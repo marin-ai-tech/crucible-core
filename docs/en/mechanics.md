@@ -1,6 +1,6 @@
 # Core mechanics and capabilities
 
-Crucible Core provides the building blocks for a multiplayer simulation in 12 Rust crates. This catalogue covers the public 0.1.0 snapshot. Each section explains what the corresponding API does and points to code or tests included in the snapshot.
+Crucible Core provides the building blocks for a multiplayer simulation in 12 Rust crates. Each section explains what the corresponding API does and points to code or tests included in the source release.
 
 ## Entity world
 

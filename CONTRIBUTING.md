@@ -4,6 +4,6 @@ Describe the intended behavior and include a small reproduction or scenario. For
 
 Keep comments, documentation, diagnostics, and test fixtures in English. Preserve the exact copyright and license notices in adapted files. Provide the upstream path and revision for any new adaptation. See the [third-party notices](backend/THIRD_PARTY_NOTICES.md) for examples.
 
-The [user guide](docs/en/user-guide.md#checks) lists the checks the maintainers run on Linux. The [CI workflow](.github/workflows/ci.yml) runs the same checks for every push to `main` and every pull request. The [versioning policy](VERSIONING.md) explains when an API change needs a new version.
+The maintainers run the [Linux checks](docs/en/user-guide.md#checks) on the development server and attach the results to the reviewed commit. The [CI workflow](.github/workflows/ci.yml) runs the same checks for every push to `main` and every pull request. The [versioning policy](VERSIONING.md) explains when an API change needs a new version.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Crucible Core by you, as defined in the Apache-2.0 license, shall be dual licensed under the [MIT license](LICENSE-MIT) and the [Apache License 2.0](LICENSE-APACHE), without any additional terms or conditions.

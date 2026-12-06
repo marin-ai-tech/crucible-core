@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::metric_history::History;
+use crate::plugins;
 
 const HTML: &[u8] = include_bytes!("../dashboard/index.html");
 const CSS: &[u8] = include_bytes!("../dashboard/dashboard.css");
@@ -19,6 +20,14 @@ pub trait Control: Send + 'static {
     fn logs(&mut self) -> Result<String, String>;
     fn start(&mut self) -> Result<(), String>;
     fn stop(&mut self) -> Result<(), String>;
+
+    fn plugins(&mut self) -> Result<Value, String> {
+        Ok(json!({ "configured": false, "plugins": [] }))
+    }
+
+    fn plugin_operation(&mut self, _arguments: &[&str]) -> Result<(), String> {
+        Err("Plugin management is disabled.".into())
+    }
 }
 
 pub struct Dashboard {
@@ -113,6 +122,10 @@ fn dispatch(request: &Request, history: &History, control: &mut impl Control) ->
             Ok(logs) => json_reply(200, json!({ "logs": logs })),
             Err(error) => json_reply(503, json!({ "error": error })),
         },
+        ("/api/plugins", "") => match control.plugins() {
+            Ok(inventory) => json_reply(200, inventory),
+            Err(error) => json_reply(503, json!({ "error": error })),
+        },
         ("/api/start" | "/api/stop", "") => {
             text(405, "Process controls require POST.").with_header(header("Allow", "POST"))
         }
@@ -129,7 +142,8 @@ fn request_header<'a>(request: &'a Request, name: &'static str) -> Option<&'a st
 }
 
 fn dispatch_control(request: &Request, host: &str, control: &mut impl Control) -> Reply {
-    if !matches!(request.url(), "/api/start" | "/api/stop") {
+    let operation = plugins::operation(request.url());
+    if !matches!(request.url(), "/api/start" | "/api/stop") && operation.is_none() {
         return text(404, "Route not found.");
     }
     let origin = format!("http://{host}");
@@ -141,10 +155,10 @@ fn dispatch_control(request: &Request, host: &str, control: &mut impl Control) -
             json!({ "error": "Open the local admin dashboard to control the server." }),
         );
     }
-    let result = if request.url() == "/api/start" {
-        control.start()
-    } else {
-        control.stop()
+    let result = match request.url() {
+        "/api/start" => control.start(),
+        "/api/stop" => control.stop(),
+        _ => control.plugin_operation(operation.as_deref().expect("known plugin operation")),
     };
     match result {
         Ok(()) => json_reply(200, json!({ "ok": true })),

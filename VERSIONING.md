@@ -16,4 +16,4 @@ Declare the stable API before tagging `v1.0.0`. Raise the major version for inco
 
 ## Release records
 
-Each release has a changelog entry, a lockfile, and a tag on the reviewed source commit. Document each breaking change with migration guidance. Corrections use a new version and tag. The first distribution channel is GitHub source releases.
+Each release has a changelog entry, a lockfile, and a tag on the reviewed source commit. Document each breaking change with migration guidance. Corrections use a new version and tag. GitHub Releases provides the source snapshot, supported binaries, and their checksum manifest.

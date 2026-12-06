@@ -10,7 +10,7 @@
 - [Architecture](architecture.md) describes the world, data, simulation loop, and state replication.
 - [Simulation loop](simulation-loop.md) explains what each tick phase computes and when the host processes network work.
 - [Simulation metrics](metrics.md) shows how to read loop counters and measure tick duration.
-- [Administrator client](admin.md) explains process control, logs, and historical telemetry.
+- [Administrator client](admin.md) explains process control, logs, historical telemetry, and signed-plugin management.
 - [Core capabilities](mechanics.md) lists the implemented systems and points to their source and tests.
 - [Extend the engine](extensions.md) shows how to write, register, and select a small extension and a core module.
 - [Run Crucible Core](running.md) explains the client boundary and shows how to run the demo host as a background service.

@@ -38,7 +38,7 @@ cargo test --workspace --locked
 - [Architecture](docs/en/architecture.md) explains the workspace and how data moves through a simulation tick.
 - [Simulation loop](docs/en/simulation-loop.md) traces the work done inside a tick and the data passed to the host.
 - [Simulation metrics](docs/en/metrics.md) documents counters, tick timings, and integration with host monitoring.
-- [Administrator client](docs/en/admin.md) shows how to control a host, inspect logs, and read tick history and mechanic statistics.
+- [Administrator client](docs/en/admin.md) covers host control, logs, tick history, and signed-plugin management.
 - [Core capabilities](docs/en/mechanics.md) lists the implemented systems with release source and test references.
 - [Extend the engine](docs/en/extensions.md) shows how to register and connect a module in a minimal Rust host.
 - [Run Crucible Core](docs/en/running.md) explains the UI boundary and Linux background service setup.
@@ -48,7 +48,7 @@ cargo test --workspace --locked
 
 ## Development process
 
-The core was developed with [OpenSpec](https://github.com/Fission-AI/OpenSpec) for specifications and SkillForge for project and agent skills. Release preparation follows the [SDLC project's](https://github.com/marin-ai-tech/sdlc) practices for verifying a fixed source snapshot, independent review and owner approval. This is a retrospective demonstration of the workflow using the existing implementation.
+The core uses [OpenSpec](https://github.com/Fission-AI/OpenSpec) for specifications and SkillForge for project and agent skills. Release preparation follows the [SDLC project's](https://github.com/marin-ai-tech/sdlc) practices for verifying a fixed source snapshot, independent review and owner approval.
 
 See the [contribution guide](CONTRIBUTING.md), [versioning policy](VERSIONING.md), and [changelog](CHANGELOG.md).
 

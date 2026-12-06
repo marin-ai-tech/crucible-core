@@ -19,7 +19,7 @@ const MANIFEST: &str = r#"
 [extension]
 id = "module-test"
 version = "0.1.0"
-core = "^0.1"
+core = "^0.2"
 id_prefix = "Test"
 
 [modules]

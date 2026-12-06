@@ -10,6 +10,7 @@ const windowTime = new Intl.DateTimeFormat("en", {
 
 const history = { page: null, before: null, previous: [], loading: false, failed: false };
 const engine = { process: null, action: null, statusRequest: 0, logsLoading: false };
+const plugins = { loading: false, action: false };
 const durationSeries = [
   { field: "mean_ns", color: "--mean", dash: [] },
   { field: "p95_ns", color: "--p95", dash: [6, 4] },
@@ -294,6 +295,134 @@ function renderEngine(data) {
     "Waiting for a saved timing window…");
 }
 
+function element(tag, value, className) {
+  const node = document.createElement(tag);
+  if (value != null) node.textContent = value;
+  if (className) node.className = className;
+  return node;
+}
+
+function pluginDetails(target, label, value) {
+  const row = element("div");
+  row.append(element("dt", label), element("dd", value ?? "—"));
+  target.append(row);
+}
+
+function renderPluginPanel(container, version, loaded) {
+  const panel = version?.panel;
+  if (!panel) return;
+  const node = element("section", null, "plugin-panel");
+  node.append(element("h3", panel.title), element("p", panel.description, "muted"));
+  const fields = element("dl");
+  const values = {
+    "package.version": version.version,
+    "package.sha256": version.sha256,
+    "host.round_phase": loaded?.round_phase,
+    "host.round_number": loaded?.round_number,
+    "host.player_count": loaded?.player_count,
+  };
+  for (const field of panel.fields) {
+    const value = field.source === "literal" ? field.value : values[field.source];
+    if (typeof value === "string" || typeof value === "number" || value == null) {
+      pluginDetails(fields, field.label, value);
+    }
+  }
+  node.append(fields);
+  container.append(node);
+}
+
+function pluginButton(label, disabled, path) {
+  const button = element("button", label);
+  button.type = "button";
+  button.disabled = disabled;
+  button.addEventListener("click", () => runPluginOperation(path));
+  return button;
+}
+
+function renderPlugins(data) {
+  setText("plugins-note", !data.configured ? "Plugin management is disabled." :
+    data.plugins.length === 0 ? "No plugin stores are configured." : "");
+  const fragments = data.plugins.map(plugin => {
+    const node = element("article", null, "plugin-entry");
+    node.append(element("h3", plugin.id));
+    if (plugin.error) {
+      node.append(element("p", plugin.error, "error"));
+      return node;
+    }
+    const details = element("dl", null, "engine-info");
+    const versions = plugin.versions ?? [];
+    const active = versions.find(version => version.identity === plugin.selected && version.verified);
+    const loaded = versions.find(version => version.identity === data.loaded?.identity && version.verified);
+    pluginDetails(details, "Selected for next start", plugin.selected ?? "None");
+    pluginDetails(details, "Loaded by host", loaded?.identity ?? (data.running ? "Unconfirmed" : "Host stopped"));
+    node.append(details);
+    const canSelect = data.running === false;
+    const base = plugin.id + "/" + (plugin.selected ?? "none") + "/";
+    const rows = element("ul");
+    for (const version of versions) {
+      const row = element("li");
+      row.append(element("code", version.identity));
+      if (version.verified) {
+        if (version.identity !== plugin.selected) {
+          row.append(pluginButton("Select", !canSelect, "select/" + base + version.identity));
+        }
+        if (version.identity === plugin.previous) {
+          row.append(pluginButton("Roll back", !canSelect, "rollback/" + base + version.identity));
+        }
+      } else {
+        row.append(element("span", " · Verification failed", "error"));
+      }
+      rows.append(row);
+    }
+    for (const archive of plugin.archives ?? []) {
+      const row = element("li");
+      row.append(element("code", archive), pluginButton("Stage", false, "stage/" + plugin.id + "/" + archive));
+      rows.append(row);
+    }
+    if (rows.childElementCount) node.append(rows);
+    else node.append(element("p", "No packages or staged candidates.", "muted"));
+    const panel = loaded ?? active;
+    if (panel?.panel_error) node.append(element("p", panel.panel_error, "muted"));
+    renderPluginPanel(node, panel, loaded ? data.loaded : null);
+    return node;
+  });
+  byId("plugin-inventory").replaceChildren(...fragments);
+}
+
+async function loadPlugins() {
+  if (plugins.loading || plugins.action) return;
+  plugins.loading = true;
+  byId("refresh-plugins").disabled = true;
+  try {
+    renderPlugins(await request("/api/plugins", { signal: AbortSignal.timeout(33000) }));
+  } catch (error) {
+    byId("plugin-inventory").replaceChildren();
+    setText("plugins-note", "Plugin inventory is temporarily unavailable.");
+    showError("plugins-error", error.message);
+  } finally {
+    plugins.loading = false;
+    byId("refresh-plugins").disabled = false;
+  }
+}
+
+async function runPluginOperation(path) {
+  if (plugins.loading || plugins.action || engine.action) return;
+  plugins.action = true;
+  byId("refresh-plugins").disabled = true;
+  showError("plugins-error", "");
+  for (const button of byId("plugin-inventory").querySelectorAll("button")) button.disabled = true;
+  try {
+    await request("/api/plugins/" + path, {
+      method: "POST", headers: { "X-Crucible-Admin": "1" }, signal: AbortSignal.timeout(33000),
+    });
+  } catch (error) {
+    showError("plugins-error", error.message);
+  } finally {
+    plugins.action = false;
+    await loadPlugins();
+  }
+}
+
 async function loadStatus() {
   if (engine.action !== null) return;
   const requestId = ++engine.statusRequest;
@@ -344,6 +473,7 @@ async function control(action) {
   } finally {
     engine.action = null;
     await loadStatus();
+    await loadPlugins();
     await loadLogs();
   }
 }
@@ -351,6 +481,10 @@ async function control(action) {
 byId("start").addEventListener("click", () => control("start"));
 byId("stop").addEventListener("click", () => control("stop"));
 byId("refresh-logs").addEventListener("click", loadLogs);
+byId("refresh-plugins").addEventListener("click", () => {
+  showError("plugins-error", "");
+  loadPlugins();
+});
 byId("older").addEventListener("click", () => loadHistory(
   history.page.next_before, [...history.previous, history.before],
 ));
@@ -364,7 +498,9 @@ renderHistory();
 loadHistory();
 loadStatus();
 loadLogs();
+loadPlugins();
 window.setInterval(() => {
   if (history.before === null) loadHistory();
   loadStatus();
 }, 5000);
+window.setInterval(loadPlugins, 15000);

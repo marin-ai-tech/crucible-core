@@ -55,7 +55,7 @@ impl System for ContactRecorder {
 /// Server with a fixture that requires the physics module. The map module is loaded as a
 /// dependency.
 fn launch(hook: Hook) -> ServerRuntime {
-    let ext = FixtureExtension::new(&manifest("physicsfx", "^0.1", &[MODULE_ID]), fixtures_dir())
+    let ext = FixtureExtension::new(&manifest("physicsfx", "^0.2", &[MODULE_ID]), fixtures_dir())
         .on_register(move |ctx| {
             ctx.system(ContactRecorder)
                 .system(Scripted(Arc::clone(&hook)));

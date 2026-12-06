@@ -8,7 +8,7 @@ The launcher checks the extension's compatible core version, resolves module dep
 
 This example adds a tick counter as a core module. The host loads the `demo` extension, which enables the counter. The same host can run a three-tick check or keep the simulation running in the foreground.
 
-Extract the source archive into `$HOME/src` so that it creates `$HOME/src/crucible-core-0.1.0`. Create the host beside that directory.
+Extract the source archive into `$HOME/src` so that it creates `$HOME/src/crucible-core-0.2.0`. Create the host beside that directory.
 
 ```sh
 mkdir -p "$HOME/src/crucible-demo-host/src"
@@ -25,9 +25,9 @@ edition = "2024"
 publish = false
 
 [dependencies]
-crucible-admin = { path = "../crucible-core-0.1.0/backend/apps/admin" }
-crucible-ecs = { path = "../crucible-core-0.1.0/backend/crates/crucible-ecs" }
-crucible-ext = { path = "../crucible-core-0.1.0/backend/crates/crucible-ext" }
+crucible-admin = { path = "../crucible-core-0.2.0/backend/apps/admin" }
+crucible-ecs = { path = "../crucible-core-0.2.0/backend/crates/crucible-ecs" }
+crucible-ext = { path = "../crucible-core-0.2.0/backend/crates/crucible-ext" }
 ```
 
 ### `extension.toml`
@@ -36,7 +36,7 @@ crucible-ext = { path = "../crucible-core-0.1.0/backend/crates/crucible-ext" }
 [extension]
 id = "demo"
 version = "0.1.0"
-core = "^0.1"
+core = "^0.2"
 
 [modules]
 require = ["tick-counter"]

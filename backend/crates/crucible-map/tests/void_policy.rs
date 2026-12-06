@@ -37,7 +37,7 @@ fn launch(
     id: &str,
     configure: impl Fn(&mut ExtensionPoints) + Send + Sync + 'static,
 ) -> ServerRuntime {
-    let ext = FixtureExtension::new(&manifest(id, "^0.1", &[MODULE_ID]), fixtures_dir())
+    let ext = FixtureExtension::new(&manifest(id, "^0.2", &[MODULE_ID]), fixtures_dir())
         .on_register(|ctx| {
             ctx.component(ComponentSpec::<Marked>::new("Marked"));
         })

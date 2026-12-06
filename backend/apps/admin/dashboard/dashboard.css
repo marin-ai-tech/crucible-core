@@ -82,6 +82,14 @@ h3 { font-size: .87rem; }
 button.primary { background: #134238; border-color: #317567; }
 button.primary:not(:disabled):hover { background: #1b5146; }
 .overview .error { margin-top: 10px; }
+.plugin-entry { border-top: 1px solid var(--line); margin-top: 14px; padding-block: 12px 4px; }
+.plugin-entry .engine-info { border-bottom: 0; margin-block: 9px; }
+.plugin-entry ul { display: grid; gap: 7px; padding-left: 20px; }
+.plugin-entry li { overflow-wrap: anywhere; }
+.plugin-entry li button { margin-inline-start: 8px; }
+.plugin-entry code { overflow-wrap: anywhere; }
+.plugin-panel { background: var(--background); padding: 12px; border-radius: 8px; margin-top: 12px; }
+.plugin-panel dl { display: flex; flex-wrap: wrap; gap: 14px 25px; margin-top: 10px; }
 .engine-info {
   display: flex;
   flex-wrap: wrap;

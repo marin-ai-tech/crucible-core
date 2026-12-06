@@ -4,7 +4,7 @@
 
 Crucible Core is a headless Rust library workspace. A host application owns the process and drives the simulation. A graphical client owns rendering, input, and on-screen controls. To connect a separate client, the host supplies a protocol adapter that converts input and replicated state between the engine and the client.
 
-The source snapshot includes the [administrator client](admin.md) for starting and stopping a host, inspecting its logs, and monitoring tick and mechanic timings. Use the [extension walkthrough](extensions.md) to build a small host and display its telemetry in the console. A networked game requires a host with a transport and a separate game client.
+The source snapshot includes the [administrator client](admin.md) for starting and stopping a host, inspecting its logs, monitoring timings, and managing signed packages on a compatible host. Use the [extension walkthrough](extensions.md) to build a small host and display its telemetry in the console. A networked game requires a host with a transport and a separate game client.
 
 ## Run the example as a Linux user service
 

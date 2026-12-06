@@ -30,7 +30,7 @@ fn all_modules(launcher: Launcher) -> Launcher {
 #[test]
 fn launcher_provides_players_resource() {
     let launcher = Launcher::new().extension(FixtureExtension::new(
-        &manifest("players", "^0.1", &[]),
+        &manifest("players", "^0.2", &[]),
         fixtures_dir(),
     ));
     let runtime = launcher
@@ -181,7 +181,7 @@ fn module_not_connected() {
 
     // An explicitly ignored component is allowed.
     let ignoring = all_modules(Launcher::new()).extension(FixtureExtension::new(
-        "[extension]\nid = \"alpha\"\nversion = \"0.1.0\"\ncore = \"^0.1\"\nid_prefix = \"Al\"\n\n\
+        "[extension]\nid = \"alpha\"\nversion = \"0.1.0\"\ncore = \"^0.2\"\nid_prefix = \"Al\"\n\n\
          [modules]\nrequire = [\"combat\"]\n\n[ignore]\nnot_implemented = [\"EnergyConsumer\"]\n",
         fixtures_dir(),
     ));
@@ -203,7 +203,7 @@ fn module_dependency_connected_automatically() {
         .module(EnergyNetworksModule)
         .module(DamageModule)
         .extension(FixtureExtension::new(
-            &manifest("fighter", "^0.1", &["combat"]),
+            &manifest("fighter", "^0.2", &["combat"]),
             fixtures_dir(),
         ));
     let server = launcher
@@ -238,7 +238,7 @@ fn module_dependency_connected_automatically() {
 #[test]
 fn unknown_module_stops_launch() {
     let launcher = Launcher::new().extension(FixtureExtension::new(
-        &manifest("lonely", "^0.1", &["nonexistent"]),
+        &manifest("lonely", "^0.2", &["nonexistent"]),
         fixtures_dir(),
     ));
     let error = launch_err(&launcher, LaunchConfig::for_extension("lonely"));
@@ -266,7 +266,7 @@ impl CoreModule for PingModule {
 #[test]
 fn network_event_name_conflict() {
     let launcher = Launcher::new().module(PingModule).extension(
-        FixtureExtension::new(&manifest("echo", "^0.1", &["ping"]), fixtures_dir()).on_register(
+        FixtureExtension::new(&manifest("echo", "^0.2", &["ping"]), fixtures_dir()).on_register(
             |ctx| {
                 ctx.network_event::<OtherPing>("Ping");
             },
@@ -295,7 +295,7 @@ fn network_event_name_conflict() {
     let ok = Launcher::new()
         .module(PingModule)
         .extension(FixtureExtension::new(
-            &manifest("echo", "^0.1", &["ping"]),
+            &manifest("echo", "^0.2", &["ping"]),
             fixtures_dir(),
         ));
     let server = ok.launch(LaunchConfig::for_extension("echo")).unwrap();
@@ -309,7 +309,7 @@ fn network_event_name_conflict() {
 #[test]
 fn console_command_registered() {
     let launcher = Launcher::new().extension(
-        FixtureExtension::new(&manifest("cmd", "^0.1", &[]), fixtures_dir()).on_register(|ctx| {
+        FixtureExtension::new(&manifest("cmd", "^0.2", &[]), fixtures_dir()).on_register(|ctx| {
             ctx.console_command("count", "entity count", |world: &mut World, _| {
                 Ok(world.entity_count().to_string())
             });
@@ -345,7 +345,7 @@ fn run_until(server: &mut ServerRuntime, state: RoundPhase, limit: u32) {
 #[test]
 fn default_implementation() {
     let launcher = Launcher::new().extension(FixtureExtension::new(
-        &manifest("plain", "^0.1", &[]),
+        &manifest("plain", "^0.2", &[]),
         fixtures_dir(),
     ));
     let mut config = LaunchConfig::for_extension("plain");
@@ -384,7 +384,7 @@ fn missing_required_point_stops_launch() {
     let launcher = Launcher::new()
         .module(MapsModule)
         .extension(FixtureExtension::new(
-            &manifest("nomaps", "^0.1", &["maps"]),
+            &manifest("nomaps", "^0.2", &["maps"]),
             fixtures_dir(),
         ));
     let error = launch_err(&launcher, LaunchConfig::for_extension("nomaps"));
@@ -408,7 +408,7 @@ impl RoundPreparationHook for PrepProbe {
 #[test]
 fn extension_without_campaign() {
     let launcher = Launcher::new().extension(FixtureExtension::new(
-        &manifest("solo", "^0.1", &[]),
+        &manifest("solo", "^0.2", &[]),
         fixtures_dir(),
     ));
     let mut config = LaunchConfig::for_extension("solo");
@@ -440,7 +440,7 @@ fn extension_without_campaign() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let probe = seen.clone();
     let with_hook = Launcher::new().extension(
-        FixtureExtension::new(&manifest("camp", "^0.1", &[]), fixtures_dir()).on_configure(
+        FixtureExtension::new(&manifest("camp", "^0.2", &[]), fixtures_dir()).on_configure(
             move |points| {
                 points.add_round_preparation_hook(PrepProbe(probe.clone()));
             },
@@ -594,7 +594,7 @@ fn shutdown_in_reverse_order() {
     let order = Arc::new(Mutex::new(Vec::new()));
     let log = order.clone();
     let launcher = all_modules(Launcher::new()).extension(
-        FixtureExtension::new(&manifest("ordered", "^0.1", &["combat"]), fixtures_dir())
+        FixtureExtension::new(&manifest("ordered", "^0.2", &["combat"]), fixtures_dir())
             .on_shutdown(move |_| log.lock().unwrap().push("ext")),
     );
     let server = launcher

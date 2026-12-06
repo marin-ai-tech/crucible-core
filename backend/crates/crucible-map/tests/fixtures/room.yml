@@ -25,7 +25,7 @@ entities:
   - uid: 1
     components:
     - type: MetaData
-      name: testbed
+      name: example
     - type: Transform
     - type: Map
       mapPaused: False

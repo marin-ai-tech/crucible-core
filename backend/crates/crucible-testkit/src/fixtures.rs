@@ -305,7 +305,7 @@ pub fn spawning_extension(data: Option<&std::path::Path>) -> FixtureExtension {
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| fixtures_dir().join("spawning"));
     let manifest = format!(
-        "[extension]\nid = \"spawning\"\nversion = \"0.1.0\"\ncore = \"^0.1\"\n\n[content]\nroots = [{:?}]\n",
+        "[extension]\nid = \"spawning\"\nversion = \"0.1.0\"\ncore = \"^0.2\"\n\n[content]\nroots = [{:?}]\n",
         dir.to_string_lossy().replace('\\', "/")
     );
     FixtureExtension::new(&manifest, fixtures_dir()).on_register(register_spawning)

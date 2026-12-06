@@ -2,7 +2,7 @@
 [extension]
 id = "alpha"
 version = "0.1.0"
-core = "^0.1"
+core = "^0.2"
 id_prefix = "Al"
 
 [modules]

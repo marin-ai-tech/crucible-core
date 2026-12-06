@@ -1,103 +1,83 @@
-# Release: on a version tag (v0.1.0), the verify job checks that the tag matches the workspace version in
-# backend/Cargo.toml and points to a commit on main, then runs format, lint, tests and the dependency policy with a
-# read-only token. The publish job attaches the source archive and its checksum to a GitHub release with the
-# changelog entry as notes; only this job can write to the repository.
-# Only repository administrators may create, move or delete v* tags (repository ruleset "Release tags"), so pushing
-# the tag is the owner's release approval.
+# Publish the owner-approved development-server artifacts without building them again.
 name: release
 
 on:
-  push:
-    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Protected annotated release tag with a staged GitHub draft
+        required: true
+        type: string
 
 permissions:
   contents: read
 
+concurrency:
+  group: core-publish-${{ inputs.tag }}
+  cancel-in-progress: false
+
 jobs:
-  verify:
+  publish:
+    if: github.repository == 'marin-ai-tech/crucible-core' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.version.outputs.version }}
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: The tag matches the workspace version
-        id: version
-        run: |
-          version="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' backend/Cargo.toml)"
-          if [ -z "${version}" ] || [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
-            echo "tag ${GITHUB_REF_NAME} does not match workspace version ${version}"
-            exit 1
-          fi
-          echo "version=${version}" >> "${GITHUB_OUTPUT}"
-
-      - name: The tag points to a commit on main
-        run: |
-          if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
-            echo "tag ${GITHUB_REF_NAME} points to ${GITHUB_SHA}, which is not on main"
-            exit 1
-          fi
-
-      - name: Install the pinned Rust toolchain
-        working-directory: backend
-        run: |
-          channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
-          rustup toolchain install "${channel}" --profile minimal --component rustfmt,clippy
-          rustc --version
-
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
-        with:
-          tool: cargo-deny@0.21.0
-
-      - name: Format, lint, tests and dependency policy
-        working-directory: backend
-        run: |
-          cargo fmt --all --check
-          cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo test --workspace --locked --no-fail-fast
-          cargo deny check
-
-  publish:
-    needs: verify
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      VERSION: ${{ needs.verify.outputs.version }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Release notes from the changelog
-        run: |
-          awk -v heading="## ${VERSION}" '
-            index($0, heading " ") == 1 || $0 == heading { found = 1; next }
-            found && /^## / { exit }
-            found { print }
-          ' CHANGELOG.md > "${RUNNER_TEMP}/release-notes.md"
-          if ! grep -q '[^[:space:]]' "${RUNNER_TEMP}/release-notes.md"; then
-            echo "CHANGELOG.md has no entry for ${VERSION}"
-            exit 1
-          fi
-
-      - name: Source archive and checksum
-        run: |
-          archive="crucible-core-${VERSION}.tar.gz"
-          git archive --format=tar.gz --prefix="crucible-core-${VERSION}/" -o "${RUNNER_TEMP}/${archive}" "${GITHUB_SHA}"
-          (cd "${RUNNER_TEMP}" && sha256sum "${archive}" > SHA256SUMS && cat SHA256SUMS)
-
-      - name: GitHub release with the archive
+      - name: Confirm the protected tag and staged release assets
+        shell: bash
         env:
+          TAG: ${{ inputs.tag }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
+            echo "Expected a Core version tag."
+            exit 1
+          fi
+
+          version="${TAG#v}"
+          tag_ref="refs/tags/$TAG"
+          test "$(git cat-file -t "$tag_ref")" = tag
+          commit="$(git rev-parse --verify "$tag_ref^{commit}")"
+          git merge-base --is-ancestor "$commit" origin/main
+
+          manifest_version="$(git show "$commit:backend/Cargo.toml" |
+            sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p')"
+          test "$manifest_version" = "$version"
+          trailers="$(git for-each-ref --format='%(contents:trailers)' "$tag_ref")"
+          approved_tree="$(printf '%s\n' "$trailers" | sed -n 's/^Reviewed-Tree: //p')"
+          approved_manifest="$(printf '%s\n' "$trailers" | sed -n 's/^Approved-Checksums-SHA256: //p')"
+          test "$approved_tree" = "$(git rev-parse "$commit^{tree}")"
+          [[ "$approved_manifest" =~ ^[0-9a-f]{64}$ ]]
+
+          source_archive="crucible-core-$version.tar.gz"
+          admin_archive="crucible-admin-$version-linux-x86_64.tar.gz"
+          draft="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,assets)"
+          jq -e --arg tag "$TAG" '.tagName == $tag and .isDraft == true' <<< "$draft" >/dev/null
+          expected="$(printf '%s\n' SHA256SUMS "$source_archive" "$admin_archive" | LC_ALL=C sort)"
+          actual="$(jq -r '.assets[].name' <<< "$draft" | LC_ALL=C sort)"
+          test "$actual" = "$expected"
+
+          stage="$(mktemp -d)"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$stage"
+          (
+            cd "$stage"
+            test "$(sha256sum SHA256SUMS | cut -d ' ' -f 1)" = "$approved_manifest"
+            sha256sum "$source_archive" "$admin_archive" | cmp - SHA256SUMS
+          )
+
+          git show "$commit:CHANGELOG.md" | awk -v heading="## $version" '
+            index($0, heading " ") == 1 || $0 == heading { found = 1; next }
+            found && /^## / { found = 0; next }
+            found { print }
+          ' > "$stage/notes.md"
+          grep -q '[^[:space:]]' "$stage/notes.md"
+
           prerelease=()
-          case "${VERSION}" in *-*) prerelease=(--prerelease) ;; esac
-          gh release create "${GITHUB_REF_NAME}" \
-            "${RUNNER_TEMP}/crucible-core-${VERSION}.tar.gz" "${RUNNER_TEMP}/SHA256SUMS" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --title "Crucible Core ${VERSION}" --notes-file "${RUNNER_TEMP}/release-notes.md" \
-            --verify-tag "${prerelease[@]}"
+          case "$version" in *-*) prerelease=(--prerelease) ;; esac
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft=false \
+            --title "Crucible Core $version" --notes-file "$stage/notes.md" "${prerelease[@]}"

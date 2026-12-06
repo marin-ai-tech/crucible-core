@@ -13,6 +13,7 @@
       <p class="wordmark">Crucible <span>Admin</span></p>
       <nav class="sections" aria-label="Sections">
         <a href="#overview">Overview</a>
+        <a href="#plugins">Plugins</a>
         <a href="#metrics">Metrics</a>
         <a href="#mechanics">Mechanics</a>
         <a href="#logs">Logs</a>
@@ -46,6 +47,16 @@
         <ul id="modules"></ul>
         <p id="engine-note" class="muted"></p>
       </div>
+    </section>
+
+    <section id="plugins" class="panel overview" aria-labelledby="plugins-heading">
+      <div class="panel-heading">
+        <h2 id="plugins-heading">Plugins</h2>
+        <button id="refresh-plugins" type="button">Refresh plugins</button>
+      </div>
+      <p id="plugins-note" class="muted" role="status">Reading plugin inventory…</p>
+      <p id="plugins-error" class="error" role="alert" hidden></p>
+      <div id="plugin-inventory"></div>
     </section>
 
     <div id="metrics" class="heading">
