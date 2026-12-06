@@ -18,10 +18,10 @@ See [Versioning](../../VERSIONING.md) for tag and compatibility rules and [Chang
 
 ## Prepare the release assets
 
-From the audited public checkout on the development server, run the [Linux checks](user-guide.md#checks). Then collect the two archives and their manifest. This example assumes the reviewed version is `0.2.0`. Use the audited checkout's toolchain and lockfile.
+From the audited public checkout on the development server, run the [Linux checks](user-guide.md#checks). Then collect the two archives and their manifest. This example assumes the reviewed version is `0.2.1`. Use the audited checkout's toolchain and lockfile.
 
 ```sh
-version=0.2.0
+version=0.2.1
 commit="$(git rev-parse HEAD)"
 test -z "$(git status --porcelain)"
 bundle="$(mktemp -d)"
@@ -41,7 +41,7 @@ tar -C "$candidate" --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
 (cd "$bundle" && sha256sum "$source_archive" "$admin_archive" > SHA256SUMS)
 ```
 
-Run the administrator smoke check using the archived binary on the development server. Give the reviewer the public commit, its tree object, the exact assets and checksum manifest, and the verification results. Make the verified bundle available to the owner for approval.
+The administrator binary links dynamically against the glibc of the build system, so it runs only on systems with that glibc version or later. The 0.2 binaries require glibc 2.39. If the build system changes, update the documented minimum before release. Run the administrator smoke check using the archived binary on the development server. Give the reviewer the public commit, its tree object, the exact assets and checksum manifest, and the verification results. Make the verified bundle available to the owner for approval.
 
 ## Publish the approved draft
 

@@ -1,6 +1,6 @@
 # Core mechanics and capabilities
 
-Crucible Core provides the building blocks for a multiplayer simulation in 12 Rust crates. Each section explains what the corresponding API does and points to code or tests included in the source release.
+Crucible Core provides the building blocks for a multiplayer simulation in 12 Rust crates. Each section explains what the corresponding API does and points to code or tests included in the source release. The workspace also contains the [administrator client](admin.md), an application for supervising a host and managing plugin packages, which this page does not cover.
 
 ## Entity world
 

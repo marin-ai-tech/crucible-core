@@ -65,7 +65,7 @@ checksum = "6e4de3bc4ea267985becf712dc6d9eed8b04c953b3fcfb339ebc87acd9804901"
 
 [[package]]
 name = "crucible-admin"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crucible-loop",
  "ctrlc",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-ecs"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crucible-ecs-macros",
  "tracing",
@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-ecs-macros"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-effects"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crucible-ecs",
  "crucible-ext",
@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-ext"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crucible-ecs",
  "crucible-loop",
@@ -119,7 +119,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-loc"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "fluent-bundle",
  "unic-langid",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-loop"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crucible-ecs",
  "crucible-players",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-map"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64",
  "crucible-ecs",
@@ -149,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-physics"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crucible-ecs",
  "crucible-ext",
@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-players"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crucible-ecs",
  "rusqlite",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-proto"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crucible-loc",
  "saphyr-parser",
@@ -184,7 +184,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-replication"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crucible-ecs",
  "crucible-ext",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-testkit"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crucible-ecs",
  "crucible-ext",

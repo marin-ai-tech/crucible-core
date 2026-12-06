@@ -4,7 +4,7 @@
 
 Crucible Core is a headless Rust library workspace. A host application owns the process and drives the simulation. A graphical client owns rendering, input, and on-screen controls. To connect a separate client, the host supplies a protocol adapter that converts input and replicated state between the engine and the client.
 
-The source snapshot includes the [administrator client](admin.md) for starting and stopping a host, inspecting its logs, monitoring timings, and managing signed packages on a compatible host. Use the [extension walkthrough](extensions.md) to build a small host and display its telemetry in the console. A networked game requires a host with a transport and a separate game client.
+The source snapshot includes the [administrator client](admin.md) for starting and stopping a host, inspecting its logs, monitoring timings, and managing signed packages for a host that supports them. The workspace includes no plugin host. Each release also provides a prebuilt client for Linux x86_64 with glibc 2.39 or later. Download it with the release's `SHA256SUMS` manifest and [verify it](user-guide.md#verify-a-release-download) before you run it, or build the client from source. Use the [extension walkthrough](extensions.md) to build a small host and display its telemetry in the console. A networked game requires a host with a transport and a separate game client.
 
 ## Run the example as a Linux user service
 
@@ -35,6 +35,8 @@ systemctl --user enable --now crucible-demo-host.service
 systemctl --user status crucible-demo-host.service
 journalctl --user -u crucible-demo-host.service -f
 ```
+
+To supervise the host from the [administrator client](admin.md) instead, do not enable this unit: the console starts the host as its own child process.
 
 On a headless server, have the administrator enable lingering for the account if the service must start at boot and keep running after logout. [loginctl reference](https://www.freedesktop.org/software/systemd/man/latest/loginctl.html#enable-linger%20USER%E2%80%A6)
 

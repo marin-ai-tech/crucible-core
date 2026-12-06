@@ -8,9 +8,12 @@ The launcher checks the extension's compatible core version, resolves module dep
 
 This example adds a tick counter as a core module. The host loads the `demo` extension, which enables the counter. The same host can run a three-tick check or keep the simulation running in the foreground.
 
-Extract the source archive into `$HOME/src` so that it creates `$HOME/src/crucible-core-0.2.0`. Create the host beside that directory.
+[Download and verify](user-guide.md#verify-a-release-download) the source archive, then extract it into `$HOME/src/crucible-core`. Create the host beside that directory.
 
 ```sh
+version=0.2.1
+mkdir -p "$HOME/src/crucible-core"
+tar -xzf "crucible-core-$version.tar.gz" --strip-components=1 -C "$HOME/src/crucible-core"
 mkdir -p "$HOME/src/crucible-demo-host/src"
 cd "$HOME/src/crucible-demo-host"
 ```
@@ -25,9 +28,9 @@ edition = "2024"
 publish = false
 
 [dependencies]
-crucible-admin = { path = "../crucible-core-0.2.0/backend/apps/admin" }
-crucible-ecs = { path = "../crucible-core-0.2.0/backend/crates/crucible-ecs" }
-crucible-ext = { path = "../crucible-core-0.2.0/backend/crates/crucible-ext" }
+crucible-admin = { path = "../crucible-core/backend/apps/admin" }
+crucible-ecs = { path = "../crucible-core/backend/crates/crucible-ecs" }
+crucible-ext = { path = "../crucible-core/backend/crates/crucible-ext" }
 ```
 
 ### `extension.toml`
@@ -41,6 +44,8 @@ core = "^0.2"
 [modules]
 require = ["tick-counter"]
 ```
+
+`core` is the range of Crucible Core versions that the extension supports, written as a Cargo-style SemVer requirement. At launch, the launcher compares it with `crucible_ext::CORE_VERSION`, the version of the core libraries built into the host. For a `0.x` version, a caret range covers one minor series: `^0.2` accepts 0.2.0 and every later 0.2 patch release, but rejects 0.1.x and 0.3.0. A range matches a prerelease such as `0.3.0-rc.1` only when the range itself names a prerelease of 0.3.0. If the version does not match, `Launcher::launch` returns `LaunchError::IncompatibleCore` in the resolution phase before anything is registered, and the message names the extension, the required range, and the core version, for example ``extension `demo` requires core version ^0.2, but this build has 0.3.0``. When you move an extension to a new minor version, verify it against that release before you widen or change the range.
 
 ### `src/main.rs`
 

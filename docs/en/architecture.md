@@ -46,4 +46,8 @@ See [the phase-by-phase walkthrough](simulation-loop.md) for the inputs and outp
 
 `crucible-ext` registers engine modules and assembles their configuration. `crucible-players` manages sessions and player profiles. `crucible-replication` produces per-player state and visibility data for the transport layer. `crucible-testkit` provides fixtures and virtual clients for headless scenarios.
 
+## Administration
+
+`crucible-admin` in `backend/apps/admin` is a separate application, not a library that the simulation depends on. It starts a host as a child process, serves a loopback dashboard, and reads the SQLite tick history that a host writes through its `collector` module. With the Python tools in `tools/plugin-preflight`, it verifies and selects signed plugin packages in a store. The workspace includes no plugin host, so loading a selected package is the job of the host. See [Administrator client](admin.md).
+
 See [the versioning policy](../../VERSIONING.md) for the scope of the compatibility contract.
