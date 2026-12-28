@@ -67,6 +67,26 @@ fn setting_a_tile() {
     assert_eq!(g.tiles().collect::<Vec<_>>(), vec![(at, tile)]);
 }
 
+/// A tile set between ticks stamps its chunk like the grid component: with the world change
+/// tick, so the per-chunk delta and the component delta agree.
+#[test]
+fn a_tile_set_between_ticks_stamps_its_chunk_with_the_change_tick() {
+    let mut world = world();
+    let (_, map_id) = create_map(&mut world);
+    let grid = create_grid(&mut world, map_id, Vec2::ZERO).unwrap();
+    world.set_current_tick(crucible_ecs::Tick(4));
+    world.set_change_tick(crucible_ecs::Tick(5));
+    let at = Vector2i::new(1, 1);
+    set_tile(&mut world, grid, at, Tile::new(1));
+    let g = world.get::<MapGrid>(grid).unwrap();
+    let chunk = g.chunk(g.chunk_of(at).0).expect("created chunk");
+    assert_eq!(chunk.last_modified(), crucible_ecs::Tick(5));
+    assert_eq!(
+        world.component_last_modified::<MapGrid>(grid),
+        Some(crucible_ecs::Tick(5))
+    );
+}
+
 /// Scenario for deterministic tile IDs.
 #[test]
 fn deterministic_tile_ids() {
@@ -362,6 +382,87 @@ fn radius_search() {
         entities_in_radius(&world, map_id, center, 5.0),
         vec![near[2]]
     );
+}
+
+#[test]
+fn radius_visitor_matches_sorted_query_after_spatial_changes() {
+    use crucible_map::{
+        for_each_entity_in_radius, for_each_entity_in_radius_with_parent, set_local_rotation,
+    };
+    let mut world = world();
+    let (map, id) = create_map(&mut world);
+    let (other, other_id) = create_map(&mut world);
+    let grid_a = create_grid(&mut world, id, Vec2::new(5.0, 0.0)).unwrap();
+    let grid_b = create_grid(&mut world, id, Vec2::new(-5.0, 0.0)).unwrap();
+    let a = spawn_at(&mut world, grid_a, Vec2::new(1.0, 2.0)).unwrap();
+    let b = spawn_at(&mut world, grid_b, Vec2::new(-2.0, 1.0)).unwrap();
+    spawn_at(&mut world, map, Vec2::new(0.0, 5.0)).unwrap();
+    spawn_at(&mut world, other, Vec2::ZERO).unwrap();
+    let compare = |world: &World| {
+        let mut cache = crucible_map::RadiusQueryCache::new(world);
+        let mut other_found = Vec::new();
+        cache.for_each_in_radius(other_id, Vec2::ZERO, 20.0, |uid, _, _| {
+            other_found.push(uid)
+        });
+        other_found.sort_unstable();
+        assert_eq!(
+            other_found,
+            entities_in_radius(world, other_id, Vec2::ZERO, 20.0)
+        );
+        for (center, radius) in [
+            (Vec2::ZERO, 5.0),
+            (Vec2::new(4.0, 1.0), 20.0),
+            (Vec2::ZERO, 0.0),
+        ] {
+            let expected = entities_in_radius(world, id, center, radius);
+            let mut actual = Vec::new();
+            for_each_entity_in_radius(world, id, center, radius, |uid, dist2| {
+                let pos = world.get::<Transform>(uid).unwrap().world_position();
+                assert_eq!(dist2, (pos - center).length_squared());
+                actual.push(uid);
+            });
+            actual.sort_unstable();
+            assert_eq!(actual, expected);
+            let mut with_parent = Vec::new();
+            for_each_entity_in_radius_with_parent(
+                world,
+                id,
+                center,
+                radius,
+                |uid, dist2, parent| {
+                    let transform = world.get::<Transform>(uid).unwrap();
+                    assert_eq!(parent, transform.parent());
+                    assert_eq!(
+                        dist2,
+                        (transform.world_position() - center).length_squared()
+                    );
+                    with_parent.push(uid);
+                },
+            );
+            with_parent.sort_unstable();
+            assert_eq!(with_parent, expected);
+            let mut cached = Vec::new();
+            cache.for_each_in_radius(id, center, radius, |uid, dist2, parent| {
+                let transform = world.get::<Transform>(uid).unwrap();
+                assert_eq!(parent, transform.parent());
+                assert_eq!(
+                    dist2,
+                    (transform.world_position() - center).length_squared()
+                );
+                cached.push(uid);
+            });
+            cached.sort_unstable();
+            assert_eq!(cached, expected);
+        }
+    };
+    compare(&world);
+    set_parent(&mut world, a, grid_b).unwrap();
+    set_local_rotation(&mut world, grid_b, 1.0).unwrap();
+    compare(&world);
+    world.queue_delete(b);
+    compare(&world);
+    world.end_tick();
+    compare(&world);
 }
 
 #[test]

@@ -11,7 +11,7 @@ const MANIFEST: &str = r#"
 [extension]
 id = "testkit"
 version = "0.1.0"
-core = "^0.2"
+core = "^0.3"
 id_prefix = "Test"
 
 [modules]

@@ -202,6 +202,7 @@ impl LaunchConfig {
 pub struct Launcher {
     core_version: Version,
     core_data: Option<PathBuf>,
+    extension_prototypes: Vec<(String, String)>,
     modules: ModuleCatalog,
     extensions: Vec<Arc<dyn Extension>>,
 }
@@ -217,6 +218,7 @@ impl Default for Launcher {
 struct DataSource {
     root: DataRoot,
     dirs: Vec<PathBuf>,
+    documents: Vec<(String, String)>,
 }
 
 struct Prepared {
@@ -234,6 +236,7 @@ impl Launcher {
         Launcher {
             core_version: Version::parse(CORE_VERSION).expect("crate version must be valid SemVer"),
             core_data: None,
+            extension_prototypes: Vec::new(),
             modules: ModuleCatalog::new(),
             extensions: Vec::new(),
         }
@@ -248,6 +251,17 @@ impl Launcher {
     /// Sets a core data root to load first.
     pub fn with_core_data(mut self, dir: impl Into<PathBuf>) -> Self {
         self.core_data = Some(dir.into());
+        self
+    }
+
+    /// Adds an in-memory prototype document to the active extension's data root.
+    /// The caller is responsible for admitting the document before launch.
+    pub fn with_extension_prototype_document(
+        mut self,
+        name: impl Into<String>,
+        yaml: impl Into<String>,
+    ) -> Self {
+        self.extension_prototypes.push((name.into(), yaml.into()));
         self
     }
 
@@ -423,6 +437,7 @@ impl Launcher {
             sources.push(DataSource {
                 root: DataRoot::new("core"),
                 dirs: vec![dir.clone()],
+                documents: Vec::new(),
             });
         }
         for module in &modules {
@@ -430,6 +445,7 @@ impl Launcher {
                 sources.push(DataSource {
                     root: DataRoot::new(&format!("module:{}", module.id())),
                     dirs: vec![dir],
+                    documents: Vec::new(),
                 });
             }
         }
@@ -439,6 +455,7 @@ impl Launcher {
                 .content_roots
                 .clone()
                 .unwrap_or_else(|| manifest.content_roots.clone()),
+            documents: self.extension_prototypes.clone(),
         });
 
         Ok(Prepared {
@@ -494,6 +511,9 @@ fn load_data(
                 })?;
                 loader.add_source(id, &file.to_string_lossy().replace('\\', "/"), &text);
             }
+        }
+        for (name, yaml) in &source.documents {
+            loader.add_source(id, name, yaml);
         }
     }
     let mut result = loader.finish(None);
@@ -570,6 +590,7 @@ pub struct ServerRuntime {
     net: NetNames,
     report: Report,
     phases: Vec<LoadPhase>,
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     hot: HotReload,
 }
 

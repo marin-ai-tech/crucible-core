@@ -15,8 +15,9 @@
 //!    `set_world_position` for change tracking and map events. Update velocity in
 //!    [`Physics`] and input state in [`InputMover`]. Mark changes to transforms
 //!    and velocities in the same tick. Body sleep does not mark the component.
-//!    Raise directed [`StartCollide`] and [`EndCollide`] events for both entities
-//!    when fixtures begin or stop touching.
+//!    Raise directed hard-collision events [`StartCollide`] and [`EndCollide`], or
+//!    soft-contact events [`StartSensorCollide`] and [`EndSensorCollide`], for both
+//!    entities when fixtures begin or stop touching.
 //!
 //! [`set_move_input`] updates the held movement intent from player input and marks
 //! [`InputMover`] changed when appropriate.
@@ -46,7 +47,10 @@ use crucible_ext::{
     ComponentData, ComponentSpec, CoreModule, FieldError, Prototypes, RegisterContext,
 };
 use crucible_loop::{SimTime, TickPhase};
-use crucible_map::{TileDefinitions, Transform, set_local_rotation, set_world_position, tile_at};
+use crucible_map::{
+    MapGrid, TileDefinitions, Transform, get_tile, set_local_rotation, set_world_position, tile_at,
+    to_local,
+};
 use crucible_proto::{FieldDef, FieldType, Node, PolymorphicDef, Value};
 use crucible_replication::{
     ButtonState, FieldSelection, InputCommandReceived, NeutralValue, StateContext, StructWriter,
@@ -243,6 +247,24 @@ pub struct EndCollide {
     pub other_fixture: u32,
 }
 
+/// Non-hard fixture contact; separate from hard collision notifications.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartSensorCollide {
+    pub our_entity: EntityUid,
+    pub other_entity: EntityUid,
+    pub our_fixture: u32,
+    pub other_fixture: u32,
+}
+
+/// End of a non-hard fixture contact, including body removal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EndSensorCollide {
+    pub our_entity: EntityUid,
+    pub other_entity: EntityUid,
+    pub our_fixture: u32,
+    pub other_fixture: u32,
+}
+
 // Ground tiles
 
 /// Movement fields read from SS14-style tile prototypes: `friction`, `mobFriction`,
@@ -377,7 +399,7 @@ pub struct PhysicsState {
 }
 
 /// Contact event with the event kind and fixture number for each of the two entities.
-type ContactNote = (ContactEventKind, EntityUid, u32, EntityUid, u32);
+type ContactNote = (ContactEventKind, EntityUid, u32, EntityUid, u32, bool);
 
 impl MapPhysics {
     /// Moves pending map events into `out` while body slots still map to entities.
@@ -385,7 +407,7 @@ impl MapPhysics {
         for e in self.world.drain_contact_events() {
             let entity = |id: BodyId| self.entities.get(id.index() as usize).copied().flatten();
             if let (Some(a), Some(b)) = (entity(e.body_a), entity(e.body_b)) {
-                out.push((e.kind, a, e.fixture_a, b, e.fixture_b));
+                out.push((e.kind, a, e.fixture_a, b, e.fixture_b, e.sensor));
             }
         }
     }
@@ -525,13 +547,31 @@ pub fn physics_phase(world: &mut World, _frame_time: f32) {
 /// for `removing`, whose body is being removed now and must receive its end event
 /// before the component disappears.
 fn raise_contacts(world: &mut World, events: Vec<ContactNote>, removing: Option<EntityUid>) {
-    for (kind, a, fa, b, fb) in events {
+    for (kind, a, fa, b, fb, sensor) in events {
         for (our, our_f, other, other_f) in [(a, fa, b, fb), (b, fb, a, fa)] {
             if Some(our) != removing && world.terminating_or_deleted(our) {
                 continue;
             }
-            match kind {
-                ContactEventKind::Started => world.raise(
+            match (kind, sensor) {
+                (ContactEventKind::Started, true) => world.raise(
+                    our,
+                    &mut StartSensorCollide {
+                        our_entity: our,
+                        other_entity: other,
+                        our_fixture: our_f,
+                        other_fixture: other_f,
+                    },
+                ),
+                (ContactEventKind::Ended, true) => world.raise(
+                    our,
+                    &mut EndSensorCollide {
+                        our_entity: our,
+                        other_entity: other,
+                        our_fixture: our_f,
+                        other_fixture: other_f,
+                    },
+                ),
+                (ContactEventKind::Started, false) => world.raise(
                     our,
                     &mut StartCollide {
                         our_entity: our,
@@ -540,7 +580,7 @@ fn raise_contacts(world: &mut World, events: Vec<ContactNote>, removing: Option<
                         other_fixture: other_f,
                     },
                 ),
-                ContactEventKind::Ended => world.raise(
+                (ContactEventKind::Ended, false) => world.raise(
                     our,
                     &mut EndCollide {
                         our_entity: our,
@@ -571,9 +611,12 @@ fn build_body(world: &World, uid: EntityUid, physics: &Physics, t: &Transform) -
 
 /// Synchronizes components into physics bodies.
 fn sync_in(world: &mut World) {
-    let mut seen = HashSet::new();
-    let uids: Vec<EntityUid> = world.query::<(Physics, Transform)>().into_snapshot();
-    for uid in uids {
+    let mut uids: Vec<EntityUid> = world.query::<(Physics, Transform)>().into_snapshot();
+    // Compact the unique, live map members in the query buffer. We only need
+    // a membership set when a previously tracked entity has disappeared.
+    let mut live = 0;
+    for i in 0..uids.len() {
+        let uid = uids[i];
         if world.terminating_or_deleted(uid) {
             continue;
         }
@@ -585,8 +628,9 @@ fn sync_in(world: &mut World) {
         let Some(map_uid) = t.map_uid().filter(|&m| m != uid) else {
             continue;
         };
-        let (position, rotation, map_id) = (t.world_position(), t.world_rotation(), t.map_id());
-        seen.insert(uid);
+        let (position, rotation) = (t.world_position(), t.world_rotation());
+        uids[live] = uid;
+        live += 1;
 
         let fixtures_tick = world
             .component_last_modified::<Fixtures>(uid)
@@ -602,7 +646,7 @@ fn sync_in(world: &mut World) {
                     || tr.fixtures_tick != fixtures_tick
             }
         };
-        let ground = ground_tile(world, map_id, position);
+        let ground = ground_tile(world, t);
         let mover = world.get::<InputMover>(uid).map(|input| Mover {
             input: *input,
             speed: world
@@ -659,6 +703,17 @@ fn sync_in(world: &mut World) {
         let tr = existing.expect("body is already tracked when no rebuild is needed");
         let s = state(world);
         let m = s.maps.get_mut(&map_uid).expect("body map exists");
+        if physics.body_type == BodyType::Static
+            && tr.position == position
+            && tr.rotation == rotation
+            && tr.physics == physics
+        {
+            // A floor edit or mover change need not touch Physics or Transform.
+            let b = m.world.body_mut(tr.body);
+            b.ground = ground;
+            b.mover = mover;
+            continue;
+        }
         if tr.physics.can_collide != physics.can_collide {
             m.world.set_can_collide(tr.body, physics.can_collide);
             m.drain_notes(&mut s.pending);
@@ -690,37 +745,39 @@ fn sync_in(world: &mut World) {
             t.physics = physics;
         }
     }
-    let gone: Vec<EntityUid> = world
-        .resource::<PhysicsState>()
-        .map(|s| {
-            s.tracked
-                .keys()
-                .copied()
-                .filter(|u| !seen.contains(u))
-                .collect()
-        })
-        .unwrap_or_default();
-    if !gone.is_empty() {
-        let s = state(world);
-        for uid in gone {
-            s.remove(uid);
-        }
+    let Some(s) = world.resource_mut::<PhysicsState>() else {
+        return;
+    };
+    // Every member of the compacted prefix has a body by this point, even
+    // after a rebuild or map transition. Equal cardinality implies equal sets.
+    if live == s.tracked.len() {
+        return;
+    }
+    let seen: HashSet<_> = uids.into_iter().take(live).collect();
+    let gone: Vec<_> = s
+        .tracked
+        .keys()
+        .copied()
+        .filter(|u| !seen.contains(u))
+        .collect();
+    for uid in gone {
+        s.remove(uid);
     }
 }
 
-/// Resolves the movement properties of the tile beneath a point on the map.
-fn ground_tile(
-    world: &World,
-    map_id: crucible_map::MapId,
-    position: crucible_map::Vec2,
-) -> GroundTile {
-    match (
-        tile_at(world, map_id, position),
-        world.resource::<GroundTiles>(),
-    ) {
-        (Some((_, _, tile)), Some(table)) => table.get(tile.type_id),
-        _ => GroundTile::default(),
-    }
+/// Uses the body's owning grid when multiple floors overlap the same world point.
+fn ground_tile(world: &World, transform: &Transform) -> GroundTile {
+    let Some(table) = world.resource::<GroundTiles>() else {
+        return GroundTile::default();
+    };
+    let position = transform.world_position();
+    let own_tile = transform.grid_uid().and_then(|grid| {
+        let at = to_local(world, grid, position)?;
+        get_tile(world, grid, MapGrid::tile_indices(at)).filter(|tile| !tile.is_empty())
+    });
+    own_tile
+        .or_else(|| tile_at(world, transform.map_id(), position).map(|(_, _, tile)| tile))
+        .map_or_else(GroundTile::default, |tile| table.get(tile.type_id))
 }
 
 /// Writes physics bodies back to ECS components and marks changes.
@@ -745,7 +802,8 @@ fn sync_out(world: &mut World) {
     }
     // Writes are order-independent. Map events such as OverVoid are raised
     // in entity order.
-    updates.sort_by_key(|u| u.0);
+    // There is exactly one update per entity, so stability is immaterial.
+    updates.sort_unstable_by_key(|u| u.0);
     for (uid, position, angle, velocity, angular, awake, input) in updates {
         if world.terminating_or_deleted(uid) {
             continue;
@@ -754,6 +812,22 @@ fn sync_out(world: &mut World) {
             continue;
         };
         let (old_position, old_rotation) = (t.world_position(), t.world_rotation());
+        // Compare the current pose in dispatch order: an earlier parent update
+        // or an OverVoid handler may already have moved this body. An unchanged
+        // static needs no mutable component access (which invalidates the ECS
+        // change journal), mover write-back or second tracked-state copy.
+        if input.is_none()
+            && to_physics(old_position) == position
+            && old_rotation as f32 == angle
+            && world.get::<Physics>(uid).is_some_and(|p| {
+                p.body_type == BodyType::Static
+                    && p.linear_velocity == velocity
+                    && p.angular_velocity == angular
+                    && p.awake == awake
+            })
+        {
+            continue;
+        }
         let parent_rotation = old_rotation - t.local_rotation();
         if to_physics(old_position) != position {
             let _ = set_world_position(world, uid, to_map(position));

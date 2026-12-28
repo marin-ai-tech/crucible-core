@@ -8,9 +8,9 @@
 ## Guides by topic
 
 - [Architecture](architecture.md) describes the world, data, simulation loop, and state replication.
-- [Simulation loop](simulation-loop.md) explains what each tick phase computes and when the host processes network work.
+- [Simulation loop](simulation-loop.md) explains what each tick phase computes, when the host processes network work, how changes between ticks and short stalls are handled, and how rules act on what a player saw.
 - [Simulation metrics](metrics.md) shows how to read loop counters and measure tick duration.
-- [Administrator client](admin.md) explains the prebuilt Linux client (glibc 2.39 or later), process control, logs, historical telemetry, signed-plugin management, and declarative plugin panels. The workspace includes no plugin host.
+- [Administrator client](admin.md) explains the prebuilt Linux client (glibc 2.39 or later), process control, logs, historical telemetry, the round director panel, signed-plugin management, and declarative plugin panels. The workspace includes no plugin host.
 - [Core capabilities](mechanics.md) lists the implemented systems and points to their source and tests.
 - [Extend the engine](extensions.md) shows how to write, register, and select a small extension and a core module, and how the `core` version range is checked.
 - [Run Crucible Core](running.md) explains the client boundary and shows how to run the demo host as a background service.

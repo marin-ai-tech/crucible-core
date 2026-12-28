@@ -23,7 +23,7 @@ Crucible Core is a Rust library workspace for building multiplayer simulations. 
 | Simulation | `crucible-map`, `crucible-physics`, `crucible-loop`, `crucible-effects` |
 | Integration | `crucible-ext`, `crucible-players`, `crucible-replication` |
 | Test support | `crucible-testkit` |
-| Administration | `crucible-admin` in `backend/apps/admin`: process control, logs, tick history, signed-plugin management, and declarative plugin panels |
+| Administration | `crucible-admin` in `backend/apps/admin`: process control, logs, tick history, a round director panel, signed-plugin management, and declarative plugin panels |
 | Plugin tools | Python scripts in `tools/plugin-preflight` that verify, stage, and select signed plugin packages for the administrator client |
 
 The workspace does not include a plugin host. The administrator client manages a package store for a host that you supply. See [Administrator client](docs/en/admin.md#manage-signed-packages).
@@ -47,7 +47,7 @@ Each GitHub release provides the source archive, a prebuilt `crucible-admin` for
 - [Architecture](docs/en/architecture.md) explains the workspace and how data moves through a simulation tick.
 - [Simulation loop](docs/en/simulation-loop.md) traces the work done inside a tick and the data passed to the host.
 - [Simulation metrics](docs/en/metrics.md) documents counters, tick timings, and integration with host monitoring.
-- [Administrator client](docs/en/admin.md) covers installation, host control, logs, tick history, signed-plugin management, and plugin panels.
+- [Administrator client](docs/en/admin.md) covers installation, host control, logs, tick history, the round director panel, signed-plugin management, and plugin panels.
 - [Core capabilities](docs/en/mechanics.md) lists the implemented systems with release source and test references.
 - [Extend the engine](docs/en/extensions.md) shows how to register and connect a module in a minimal Rust host and how the core version range is checked.
 - [Run Crucible Core](docs/en/running.md) explains the UI boundary and Linux background service setup.

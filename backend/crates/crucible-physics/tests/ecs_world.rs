@@ -7,14 +7,20 @@ use std::sync::{Arc, Mutex};
 
 use crucible_ecs::{EntityUid, System, SystemInit, Tick, World};
 use crucible_ext::{LaunchConfig, Launcher, ServerRuntime};
-use crucible_map::{MapModule, Transform, create_map, spawn_at};
+use crucible_map::{
+    MapModule, Tile, TileDefinitions, Transform, Vec2 as MapVec2, Vector2i, anchor,
+    anchored_entities, create_grid, create_map, entities_in_radius, register_tile_kind,
+    set_local_position, set_local_rotation, set_parent, set_tile, spawn_at, tile_at,
+};
 use crucible_physics::ecs::{
-    EndCollide, Fixtures, INPUT_MOVER_HELD_MOVE_BUTTONS, MODULE_ID, Physics, PhysicsModule,
-    PhysicsState, StartCollide, set_move_input, tile_fields,
+    EndCollide, EndSensorCollide, Fixtures, GroundTiles, INPUT_MOVER_HELD_MOVE_BUTTONS, MODULE_ID,
+    Physics, PhysicsModule, PhysicsState, StartCollide, StartSensorCollide, set_move_input,
+    tile_fields, to_map,
 };
 use crucible_physics::{
     BodyType, Fixture, InputMover, MoveButtons, MovementSpeedModifier, Polygon, Shape, Vec2,
 };
+use crucible_proto::{DataRoot, PrototypeLoader, Registry};
 use crucible_testkit::fixtures::{FixtureExtension, fixtures_dir, manifest};
 
 type Hook = Arc<dyn Fn(&mut World) + Send + Sync>;
@@ -49,13 +55,27 @@ impl System for ContactRecorder {
                 .0
                 .push((uid, "end", ev.other_entity));
         });
+        init.subscribe::<Physics, StartSensorCollide, _>(|world, uid, ev| {
+            world.resource_mut::<ContactLog>().unwrap().0.push((
+                uid,
+                "sensor-start",
+                ev.other_entity,
+            ));
+        });
+        init.subscribe::<Physics, EndSensorCollide, _>(|world, uid, ev| {
+            world.resource_mut::<ContactLog>().unwrap().0.push((
+                uid,
+                "sensor-end",
+                ev.other_entity,
+            ));
+        });
     }
 }
 
 /// Server with a fixture that requires the physics module. The map module is loaded as a
 /// dependency.
 fn launch(hook: Hook) -> ServerRuntime {
-    let ext = FixtureExtension::new(&manifest("physicsfx", "^0.2", &[MODULE_ID]), fixtures_dir())
+    let ext = FixtureExtension::new(&manifest("physicsfx", "^0.3", &[MODULE_ID]), fixtures_dir())
         .on_register(move |ctx| {
             ctx.system(ContactRecorder)
                 .system(Scripted(Arc::clone(&hook)));
@@ -140,6 +160,89 @@ fn contact_start_and_end() {
         .world_position()
         .x;
     assert!(x < 0.0, "body moved away from the wall: x = {x}");
+}
+
+#[test]
+fn non_hard_fixture_reports_contact_without_blocking_the_body() {
+    let mut server = launch(Arc::new(|_| {}));
+    let world = server.world_mut();
+    let (map, _) = create_map(world);
+    let mut fixture = square(0.5, 1, 1);
+    fixture.fixtures[0].1.hard = false;
+    let sensor = body(
+        world,
+        map,
+        (1.1, 0.0),
+        Physics::new(BodyType::Static),
+        fixture,
+    );
+    let mut moving = Physics::new(BodyType::Dynamic);
+    moving.linear_velocity = Vec2::new(4.0, 0.0);
+    let target = body(world, map, (0.0, 0.0), moving, square(0.5, 1, 1));
+    for _ in 0..40 {
+        Physics::set_linear_velocity(server.world_mut(), target, Vec2::new(4.0, 0.0));
+        server.run_ticks(1);
+    }
+    let log = &server.world().resource::<ContactLog>().unwrap().0;
+    assert!(log.contains(&(sensor, "sensor-start", target)), "{log:?}");
+    assert!(log.contains(&(sensor, "sensor-end", target)), "{log:?}");
+    assert!(
+        !log.iter()
+            .any(|(_, kind, _)| *kind == "start" || *kind == "end"),
+        "{log:?}"
+    );
+    assert!(
+        server
+            .world()
+            .get::<Transform>(target)
+            .unwrap()
+            .world_position()
+            .x
+            > 2.1
+    );
+}
+
+#[test]
+fn non_hard_contact_end_on_body_deletion_is_unique_and_separate() {
+    let mut server = launch(Arc::new(|_| {}));
+    let world = server.world_mut();
+    let (map, _) = create_map(world);
+    let mut fixture = square(0.5, 1, 1);
+    fixture.fixtures[0].1.hard = false;
+    let sensor = body(
+        world,
+        map,
+        (1.1, 0.0),
+        Physics::new(BodyType::Static),
+        fixture,
+    );
+    let mut moving = Physics::new(BodyType::Dynamic);
+    moving.linear_velocity = Vec2::new(4.0, 0.0);
+    let target = body(world, map, (0.0, 0.0), moving, square(0.5, 1, 1));
+    server.run_ticks(15);
+    assert!(
+        server
+            .world()
+            .resource::<ContactLog>()
+            .unwrap()
+            .0
+            .contains(&(sensor, "sensor-start", target))
+    );
+    server.world_mut().delete(target);
+    server.run_ticks(2);
+    let log = &server.world().resource::<ContactLog>().unwrap().0;
+    assert_eq!(
+        log.iter()
+            .filter(|entry| **entry == (sensor, "sensor-end", target))
+            .count(),
+        1,
+        "{log:?}"
+    );
+    assert!(
+        !log.iter()
+            .any(|(_, kind, _)| *kind == "start" || *kind == "end"),
+        "{log:?}"
+    );
 }
 
 /// Returns the server, both touching bodies, and the number of recorded events.
@@ -324,11 +427,11 @@ fn velocity_change_reaches_the_state() {
     );
 }
 
-/// Controlled body at (0.5, 0.5) on map `map_uid`.
-fn spawn_mob(world: &mut World, map_uid: EntityUid) -> EntityUid {
+/// Controlled body at (0.5, 0.5) local to its map or grid.
+fn spawn_mob(world: &mut World, parent: EntityUid) -> EntityUid {
     let uid = body(
         world,
-        map_uid,
+        parent,
         (0.5, 0.5),
         Physics {
             fixed_rotation: true,
@@ -436,4 +539,281 @@ fn input_tick_never_goes_back() {
     assert!(set_move_input(world, uid, 0, MoveButtons::UP, true));
     world.set_current_tick(Tick(3));
     set_move_input(world, uid, 0, MoveButtons::UP, false);
+}
+
+fn moving_grid_floors(world: &mut World) -> (Tile, Tile) {
+    let mut registry = Registry::new();
+    register_tile_kind(&mut registry, tile_fields()).unwrap();
+    let mut loader = PrototypeLoader::new(&registry);
+    let root = loader.add_root(DataRoot::new("moving-grid-physics"));
+    loader.add_source(
+        root,
+        "moving-grid-tiles.yml",
+        r#"
+- type: tile
+  id: ScenarioEmpty
+  name: scenario-empty
+  empty: true
+- type: tile
+  id: ScenarioBaseFloor
+  name: scenario-base-floor
+  friction: 2
+- type: tile
+  id: ScenarioTransportFloor
+  name: scenario-transport-floor
+  friction: 1
+"#,
+    );
+    let (prototypes, _) = loader.finish(None).into_result().unwrap();
+    let tile_defs = TileDefinitions::from_prototypes(&prototypes).unwrap();
+    world.insert_resource(GroundTiles::from_prototypes(&prototypes, &tile_defs));
+    (
+        Tile::new(tile_defs.id("ScenarioBaseFloor").unwrap()),
+        Tile::new(tile_defs.id("ScenarioTransportFloor").unwrap()),
+    )
+}
+
+fn assert_physics_matches_transform(world: &World, uid: EntityUid) {
+    let transform = world.get::<Transform>(uid).unwrap();
+    let body = world.resource::<PhysicsState>().unwrap().body(uid).unwrap();
+    assert!(to_map(body.position()).approx_eq(transform.world_position(), 1e-4));
+    assert!((f64::from(body.angle()) - transform.world_rotation()).abs() < 1e-5);
+}
+
+fn transfer_passenger(world: &mut World, passenger: EntityUid, item: EntityUid, grid: EntityUid) {
+    let [before, held_before] = [passenger, item].map(|uid| {
+        let transform = world.get::<Transform>(uid).unwrap();
+        (
+            transform.world_position(),
+            transform.world_rotation(),
+            transform.teleport_count(),
+        )
+    });
+    let old_grid = world
+        .get::<Transform>(passenger)
+        .unwrap()
+        .grid_uid()
+        .unwrap();
+
+    set_parent(world, passenger, grid).unwrap();
+
+    for (uid, (position, rotation, teleports)) in [(passenger, before), (item, held_before)] {
+        let transform = world.get::<Transform>(uid).unwrap();
+        assert_eq!(transform.grid_uid(), Some(grid));
+        assert!(transform.world_position().approx_eq(position, 1e-5));
+        assert!((transform.world_rotation() - rotation).abs() < 1e-5);
+        assert_eq!(transform.teleport_count(), teleports);
+    }
+    assert_eq!(
+        world.get::<Transform>(item).unwrap().parent(),
+        Some(passenger)
+    );
+    let children = world.get::<Transform>(grid).unwrap().children();
+    assert_eq!(children.iter().filter(|&&uid| uid == passenger).count(), 1);
+    assert!(
+        !world
+            .get::<Transform>(old_grid)
+            .unwrap()
+            .children()
+            .contains(&passenger)
+    );
+}
+
+#[test]
+fn stationary_body_tracks_floor_edits_map_changes_and_replacement() {
+    let mut server = launch(Arc::new(|_| {}));
+    let world = server.world_mut();
+    let (_, map_id) = create_map(world);
+    let (_, other_map_id) = create_map(world);
+    let grid = create_grid(world, map_id, MapVec2::ZERO).unwrap();
+    let other = create_grid(world, other_map_id, MapVec2::ZERO).unwrap();
+    let (rough, smooth) = moving_grid_floors(world);
+    let tile = Vector2i::new(0, 0);
+    set_tile(world, grid, tile, rough).unwrap();
+    set_tile(world, other, tile, rough).unwrap();
+    let wall = body(
+        world,
+        grid,
+        (0.5, 0.5),
+        Physics::default(),
+        square(0.4, 1, 1),
+    );
+    server.run_ticks(2);
+    let friction = |world: &World| {
+        world
+            .resource::<PhysicsState>()
+            .unwrap()
+            .body(wall)
+            .unwrap()
+            .ground
+            .friction
+    };
+    assert_eq!(friction(server.world()), 2.0);
+    let modified = server.world().component_last_modified::<Physics>(wall);
+    set_tile(server.world_mut(), grid, tile, smooth).unwrap();
+    server.tick();
+    assert_eq!(friction(server.world()), 1.0);
+    assert_eq!(
+        server.world().component_last_modified::<Physics>(wall),
+        modified
+    );
+
+    set_parent(server.world_mut(), wall, other).unwrap();
+    server.tick();
+    assert_eq!(friction(server.world()), 2.0);
+    assert_physics_matches_transform(server.world(), wall);
+
+    // Equal live counts do not imply equal sets when membership changes.
+    let world = server.world_mut();
+    world.remove_component::<Transform>(wall);
+    let new_wall = body(
+        world,
+        grid,
+        (0.5, 0.5),
+        Physics::default(),
+        square(0.4, 1, 1),
+    );
+    server.tick();
+    let state = server.world().resource::<PhysicsState>().unwrap();
+    assert_eq!(state.body_count(), 1);
+    assert!(state.body(wall).is_none());
+    assert_eq!(state.body(new_wall).unwrap().ground.friction, 1.0);
+}
+
+#[test]
+fn moving_grid_preserves_onboard_poses_and_contacts_across_grid_ownership() {
+    let mut server = launch(Arc::new(|_| {}));
+    let world = server.world_mut();
+    let (map_uid, map_id) = create_map(world);
+    // The stationary grid is registered first and wins a map-wide tile lookup in overlaps.
+    let base = create_grid(world, map_id, MapVec2::ZERO).unwrap();
+    let transport = create_grid(world, map_id, MapVec2::new(20.0, 20.0)).unwrap();
+    let (base_floor, transport_floor) = moving_grid_floors(world);
+    for x in 3..=7 {
+        set_tile(world, base, Vector2i::new(x, 4), base_floor).unwrap();
+    }
+    for y in -2..=1 {
+        set_tile(world, transport, Vector2i::new(0, y), transport_floor).unwrap();
+    }
+    let wall = body(
+        world,
+        base,
+        (6.5, 4.5),
+        Physics::new(BodyType::Static),
+        square(0.5, 1, 2),
+    );
+    let cargo = body(
+        world,
+        transport,
+        (0.5, 1.5),
+        Physics::new(BodyType::Static),
+        square(0.25, 1, 2),
+    );
+    let slot = anchor(world, cargo).unwrap();
+    let passenger = spawn_mob(world, transport);
+    let item = spawn_at(world, passenger, MapVec2::new(0.25, 0.0)).unwrap();
+    let original = world.get::<Transform>(passenger).unwrap().world_position();
+    server.tick();
+
+    let world = server.world_mut();
+    set_local_position(world, transport, MapVec2::new(5.0, 4.0)).unwrap();
+    set_local_rotation(world, transport, std::f64::consts::FRAC_PI_2).unwrap();
+    server.tick();
+
+    let world = server.world();
+    let positions = [
+        (passenger, MapVec2::new(4.5, 4.5)),
+        (cargo, MapVec2::new(3.5, 4.5)),
+        (item, MapVec2::new(4.5, 4.75)),
+        (wall, MapVec2::new(6.5, 4.5)),
+    ];
+    for (uid, expected) in positions {
+        let transform = world.get::<Transform>(uid).unwrap();
+        assert!(transform.world_position().approx_eq(expected, 1e-5));
+        assert_eq!(transform.map_uid(), Some(map_uid));
+        assert!(entities_in_radius(world, map_id, expected, 0.1).contains(&uid));
+    }
+    assert!(!entities_in_radius(world, map_id, original, 0.1).contains(&passenger));
+    assert_eq!(anchored_entities(world, transport, slot), vec![cargo]);
+    assert!(anchored_entities(world, base, slot).is_empty());
+    assert_eq!(
+        world.get::<Transform>(passenger).unwrap().local_position(),
+        MapVec2::new(0.5, 0.5)
+    );
+    assert_eq!(
+        world.get::<Transform>(cargo).unwrap().local_position(),
+        MapVec2::new(0.5, 1.5)
+    );
+    for uid in [passenger, cargo, wall] {
+        assert_physics_matches_transform(world, uid);
+    }
+
+    let position = world.get::<Transform>(passenger).unwrap().world_position();
+    assert_eq!(tile_at(world, map_id, position).unwrap().0, base);
+    let physics = world.resource::<PhysicsState>().unwrap();
+    assert_eq!(physics.body(passenger).unwrap().ground.friction, 1.0);
+    assert!(world.resource::<ContactLog>().unwrap().0.is_empty());
+
+    assert!(set_move_input(
+        server.world_mut(),
+        passenger,
+        0,
+        MoveButtons::RIGHT,
+        true
+    ));
+    server.run_ticks(40);
+    let world = server.world();
+    let stopped = world.get::<Transform>(passenger).unwrap().world_position();
+    assert!(stopped.x > 5.3 && stopped.x < 6.0, "{stopped:?}");
+    assert!((stopped.y - 4.5).abs() < 0.03, "{stopped:?}");
+    let contacts = &world.resource::<ContactLog>().unwrap().0;
+    assert!(
+        contacts.contains(&(passenger, "start", wall)),
+        "{contacts:?}"
+    );
+    assert!(
+        contacts.contains(&(wall, "start", passenger)),
+        "{contacts:?}"
+    );
+    assert_physics_matches_transform(world, passenger);
+
+    let world = server.world_mut();
+    assert!(set_move_input(
+        world,
+        passenger,
+        0,
+        MoveButtons::RIGHT,
+        false
+    ));
+    Physics::set_linear_velocity(world, passenger, Vec2::ZERO);
+    transfer_passenger(world, passenger, item, base);
+    server.tick();
+    let world = server.world();
+    let physics = world.resource::<PhysicsState>().unwrap();
+    assert_eq!(physics.body_count(), 3);
+    assert_eq!(physics.body(passenger).unwrap().ground.friction, 2.0);
+    assert_physics_matches_transform(world, passenger);
+
+    let world = server.world_mut();
+    transfer_passenger(world, passenger, item, transport);
+    server.tick();
+    let world = server.world();
+    let physics = world.resource::<PhysicsState>().unwrap();
+    assert_eq!(physics.body_count(), 3);
+    assert_eq!(physics.body(passenger).unwrap().ground.friction, 1.0);
+    assert_physics_matches_transform(world, passenger);
+
+    set_local_position(server.world_mut(), transport, MapVec2::new(20.0, 20.0)).unwrap();
+    server.tick();
+    let world = server.world();
+    assert_physics_matches_transform(world, passenger);
+    assert_physics_matches_transform(world, cargo);
+    let contacts = &world.resource::<ContactLog>().unwrap().0;
+    assert!(contacts.contains(&(passenger, "end", wall)), "{contacts:?}");
+    assert!(contacts.contains(&(wall, "end", passenger)), "{contacts:?}");
+    assert_eq!(
+        world.get::<Transform>(wall).unwrap().world_position(),
+        MapVec2::new(6.5, 4.5)
+    );
+    assert_eq!(anchored_entities(world, transport, slot), vec![cargo]);
 }

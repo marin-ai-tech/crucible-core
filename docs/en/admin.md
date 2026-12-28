@@ -9,7 +9,7 @@
 Each GitHub release includes `crucible-admin-<version>-linux-x86_64.tar.gz` and a `SHA256SUMS` manifest. The prebuilt client runs on Linux x86_64 with glibc 2.39 or later. Run `ldd --version` to check the installed glibc version. Download both files, verify the archive, then extract it into a directory of its own. The archive contains `crucible-admin`, `LICENSE-MIT`, and `LICENSE-APACHE`.
 
 ```sh
-version=0.2.1
+version=0.3.0
 base="https://github.com/marin-ai-tech/crucible-core/releases/download/v$version"
 mkdir -p "$HOME/opt/crucible-admin" && cd "$HOME/opt/crucible-admin"
 curl -fLO "$base/crucible-admin-$version-linux-x86_64.tar.gz"
@@ -69,6 +69,7 @@ ssh -N -L 9400:127.0.0.1:9400 user@server
 - **Tick history.** Each five-second window shows mean, p95, p99, maximum, and counts for executed or skipped ticks. Page back through the SQLite history to inspect earlier runs. History retains up to seven days.
 - **Extensions and mechanics.** An instrumented host reports its active extension and enabled modules. The latest window lists measured ECS updates and named phase handlers with call counts, total time, and maximum time.
 - **Plugins.** When plugin management is configured, the console lists each package version with its SHA-256 digest, the version selected for the next start, and the version the running host reports as loaded.
+- **Director.** When the host runs a round director and [publishes its state](#connect-a-round-director), the panel shows the preset, round, budget, recent decisions and candidate events, and sends director commands. A host that never publishes director state shows that none has been recorded; a host that publishes `{"active": false}` shows that no director is active. After the host stops, the panel keeps its last state and disables the commands.
 
 The example in the extension walkthrough reports its active extension, the counter module, and the counter system's timings. The first tick history window appears after about five seconds.
 
@@ -104,7 +105,7 @@ The configuration lists up to eight plugin entries. All paths must be absolute. 
       "store": "/srv/crucible/store/example",
       "inbox": "/srv/crucible/inbox/example",
       "trusted_key": "/srv/crucible/keys/example.pem",
-      "core": "0.2.1",
+      "core": "0.3.0",
       "abi": 1,
       "os": "linux",
       "arch": "x86_64",
@@ -128,11 +129,11 @@ Copy signed `.tar` archives into the inbox. Archive names start with a letter or
 
 ### Version limit and manual pruning
 
-The console lists at most 16 versions per plugin entry. Staging does not check this limit. If the store holds more than 16 versions, the entry shows an error instead of its inventory, and you cannot select or roll back from the console until you prune it. Crucible Core has no pruning command. To prune a store:
+The console lists at most 16 versions per plugin entry. Staging or installing a new version into a store that already holds 16 fails with `plugin version limit reached; remove an old version first`, and the store stays unchanged. Crucible Core has no pruning command. To make room, or to recover a store that an earlier release filled beyond 16 versions (the entry then shows an error instead of its inventory):
 
 1. Stop the host, make sure that nobody is staging a package, and work as the service account that owns the store (its mode is `0700`).
 2. Read `active` and `previous` from the store's `state.json`. Keep those two versions and any version you plan to select next.
-3. Delete enough other version directories from the store's `versions` directory to leave at most 16 in total, for example `rm -rf -- /srv/crucible/store/example/versions/<identity>`.
+3. Delete other version directories from the store's `versions` directory until it holds fewer than 16, for example `rm -rf -- /srv/crucible/store/example/versions/<identity>`.
 
 ### Store layout
 
@@ -202,3 +203,12 @@ The console resolves live fields when the running process reports the identity o
 The client passes `CRUCIBLE_METRICS_DB` to the managed process. A host can read that path, initialize `crucible_admin::collector::Collector` with its metadata and the current `GameLoop::metrics()`, and attach its observations to the tick and work observer hooks. Call `Collector::poll` after each clock-driven iteration to enqueue complete windows and `Collector::finish` on orderly shutdown.
 
 Each host should use its own database and log paths. The SQLite writer runs separately from the simulation. The client reads the same database while the host is running or stopped. [Metrics API](metrics.md) · [Collector source](../../backend/apps/admin/src/collector.rs)
+
+## Connect a round director
+
+Crucible Core includes no round director; the panel shows one that your host runs, for example a rule that schedules round events from a budget. The host and the console exchange director state and commands through the same metrics database.
+
+- **State.** Call `Collector::poll_director` with a JSON object on each iteration. Send `{"active": false}` when no director runs. An active state must carry `preset` (text), the non-negative integers `round`, `budget`, `spent` and `remaining`, and the arrays `history` and `candidates`. `next_tick` is a non-negative integer or `null`, and an optional `paused: true` marks a paused director. Each history entry has `tick`, `event`, `cost`, `remaining` and `outcome`; each candidate has `event`, `cost`, `available` and an optional `reason`. The console reports a state that lacks a required field as invalid. The collector adds `updated_at_ms`, writes a changed state at most once per second and repeats an unchanged one every five seconds, so the console can mark an active director as stale when its host falls silent for more than 10 seconds.
+- **Commands.** The console accepts `pause`, `resume`, `skip` and `force` from the loopback interface; `force` names a rule of up to 128 bytes. Take pending commands with `Collector::try_director_command`, apply them on the simulation thread, and report the outcome and tick with `Collector::complete_director_command`. Commands still pending when the host restarts are rejected as inactive. If the host does not settle a command within 30 seconds, the console unlocks its controls and the command stays pending in the journal.
+
+The console lists the last 30 commands with their status, reason and the tick at which the host applied them. [Collector source](../../backend/apps/admin/src/collector.rs)

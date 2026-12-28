@@ -5,13 +5,13 @@
 //! The Robust `Contact.cs` and `SharedPhysicsSystem.Contacts.cs` implementations carry Ms-PL
 //! headers and were excluded from the port.
 //! The solver follows these rules:
-//! - Both fixtures must be hard, their collision filters must overlap in at least one direction,
+//! - Collision filters must overlap in at least one direction,
 //!   and their bodies cannot both be static or kinematic, or both be controllers.
 //! - Body A has the higher shape type number. Polygons precede circles.
 //! - Contact friction is √(f₁·f₂), and restitution is the higher of the two.
 //! - A contact persists while the exact fixture AABBs overlap. Sleeping contacts are not updated.
 //! - New manifold points inherit impulses from old points with matching feature keys.
-//! - Starting or ending a touch wakes both bodies.
+//! - Starting or ending a hard touch wakes both bodies; sensor transitions do not.
 
 use crate::body::{Body, BodyId, BodyType};
 use crate::collision::{Manifold, collide};
@@ -29,6 +29,9 @@ pub(crate) struct Contact {
     pub restitution: f32,
     /// Whether the contact already belongs to an island in this substep.
     pub island: bool,
+    /// Temporary flag for a touching sensor excluded from the impulse solver.
+    pub solver_suppressed: bool,
+    pub sensor: bool,
 }
 
 impl Contact {
@@ -42,7 +45,7 @@ impl Contact {
     }
 }
 
-/// Touch start or end during a tick, used for ECS events `StartCollide` and `EndCollide`.
+/// Touch start or end during a tick, classified as hard collision or sensor contact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContactEvent {
     pub kind: ContactEventKind,
@@ -50,6 +53,8 @@ pub struct ContactEvent {
     pub fixture_a: u32,
     pub body_b: BodyId,
     pub fixture_b: u32,
+    /// At least one fixture in this contact is non-hard.
+    pub sensor: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,12 +65,9 @@ pub enum ContactEventKind {
     Ended,
 }
 
-/// Whether fixture `fa` of body `a` and fixture `fb` of body `b` can collide.
+/// Whether the pair is eligible for a hard collision or a sensor contact.
 pub(crate) fn should_collide(a: &Body, fa: usize, b: &Body, fb: usize) -> bool {
     let (xa, xb) = (&a.fixtures[fa], &b.fixtures[fb]);
-    if !(xa.hard && xb.hard) {
-        return false;
-    }
     if !xa.layers_overlap(xb) {
         return false;
     }
@@ -107,6 +109,8 @@ pub(crate) fn new_contact(bodies: &[Body], a: u32, fa: u32, b: u32, fb: u32) -> 
         friction: (xa.friction * xb.friction).sqrt(),
         restitution: xa.restitution.max(xb.restitution),
         island: false,
+        solver_suppressed: false,
+        sensor: !(xa.hard && xb.hard),
     }
 }
 

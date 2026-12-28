@@ -13,6 +13,7 @@ crucible-map = { workspace = true }
 crucible-players = { workspace = true }
 crucible-ext = { workspace = true }
 crucible-loop = { workspace = true }
+serde = { version = "1.0.229", features = ["derive"] }
 tracing = "0.1.44"
 
 [dev-dependencies]

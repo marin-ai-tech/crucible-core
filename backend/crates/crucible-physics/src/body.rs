@@ -50,6 +50,8 @@
 // misrepresented as being the original software.
 // 3. This notice may not be removed or altered from any source distribution.
 //
+// PhysicsComponent is heavily modified from Box2D.
+//
 // ALTERED SOURCE VERSION: ported to Rust and reduced for Crucible (crucible-physics); not the original software.
 
 //! Physics bodies and fixtures. Their names follow Robust, and their fields cover the subset

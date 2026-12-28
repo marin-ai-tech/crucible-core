@@ -3,9 +3,13 @@
 use std::any::{Any, TypeId};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::builder::WorldBuilder;
 use crate::change::{FieldMask, NetworkedComponent, Tick};
+use crate::change_journal::{
+    ChangeCursor, ChangeHistoryError, ChangeJournal, EntityChange, EntityChangeKind,
+};
 use crate::component::{
     Component, ComponentAdd, ComponentError, ComponentInit, ComponentLifeStage, ComponentMeta,
     ComponentRemove, ComponentShutdown, ComponentStartup, EntityTerminating, ErasedStorage,
@@ -18,6 +22,9 @@ use crate::registry::{ComponentRegistration, ComponentRegistry, RegistryError};
 
 /// Default event dispatch nesting limit.
 pub const DEFAULT_MAX_EVENT_DEPTH: u32 = 64;
+
+const STRUCTURAL_CHANGE_LIMIT: usize = 65_536;
+static NEXT_WORLD_ID: AtomicU64 = AtomicU64::new(1);
 
 type QueuedEvent = Box<dyn FnOnce(&mut World) + Send + Sync>;
 
@@ -35,11 +42,18 @@ pub struct World {
     registry: ComponentRegistry,
     resources: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
     current_tick: Tick,
+    /// Tick stamped on changes. Equals `current_tick` inside a tick; between ticks the loop
+    /// moves it to the next tick (see [`World::set_change_tick`]).
+    change_tick: Tick,
     event_depth: u32,
     max_event_depth: u32,
     event_depth_overflows: u64,
     deletion_queue: VecDeque<EntityUid>,
     event_queue: VecDeque<QueuedEvent>,
+    world_id: u64,
+    structural_revision: u64,
+    structural_changes: VecDeque<(u64, EntityUid)>,
+    change_journal: Option<ChangeJournal>,
 }
 
 impl Default for World {
@@ -59,11 +73,16 @@ impl World {
             registry: ComponentRegistry::default(),
             resources: HashMap::new(),
             current_tick: Tick::ZERO,
+            change_tick: Tick::ZERO,
             event_depth: 0,
             max_event_depth: DEFAULT_MAX_EVENT_DEPTH,
             event_depth_overflows: 0,
             deletion_queue: VecDeque::new(),
             event_queue: VecDeque::new(),
+            world_id: NEXT_WORLD_ID.fetch_add(1, Ordering::Relaxed),
+            structural_revision: 0,
+            structural_changes: VecDeque::new(),
+            change_journal: None,
         }
     }
 
@@ -155,7 +174,10 @@ impl World {
     /// receive only `ComponentAdd` until [`initialize_entity`](World::initialize_entity) initializes
     /// and starts them. This is how entities are created from prototypes.
     pub fn spawn_uninitialized(&mut self) -> EntityUid {
-        self.entities.alloc(self.current_tick)
+        let uid = self.entities.alloc(self.change_tick);
+        self.record_structural_change(uid);
+        self.record_entity_change(uid, EntityChangeKind::Spawned);
+        uid
     }
 
     /// Initializes and starts the entity, equivalent to `InitializeAndStartEntity`. Sends
@@ -211,10 +233,23 @@ impl World {
     }
 
     /// Records the entity's prototype identifier for the prototype loader.
+    /// Every successful assignment advances its per-generation revision, including
+    /// assignments of the same value. Returns false if absent or revision is exhausted.
     pub fn set_entity_prototype(&mut self, uid: EntityUid, prototype: Option<Arc<str>>) -> bool {
+        let Some(revision) = self
+            .entities
+            .meta(uid)
+            .and_then(|meta| meta.prototype_revision.checked_add(1))
+        else {
+            return false;
+        };
+        if self.change_journal.is_some() && self.entities.meta(uid).is_some() {
+            self.invalidate_change_history();
+        }
         match self.entities.meta_mut(uid) {
             Some(meta) => {
                 meta.prototype = prototype;
+                meta.prototype_revision = revision;
                 true
             }
             None => false,
@@ -229,6 +264,97 @@ impl World {
     /// Snapshot of live entities in internal index order.
     pub fn entities(&self) -> Vec<EntityUid> {
         self.entities.iter().collect()
+    }
+
+    /// Cursor for independently tracking entity and component structural changes.
+    pub fn structural_cursor(&self) -> (u64, u64) {
+        (self.world_id, self.structural_revision)
+    }
+
+    /// Changes after a cursor, or `None` when it belongs to another world or fell behind the
+    /// bounded journal. Callers must rebuild their state when the cursor is unavailable.
+    pub fn structural_changes_since(&self, cursor: (u64, u64)) -> Option<Vec<EntityUid>> {
+        let (world_id, revision) = cursor;
+        if world_id != self.world_id || revision > self.structural_revision {
+            return None;
+        }
+        if let Some((first, _)) = self.structural_changes.front()
+            && revision < first.saturating_sub(1)
+        {
+            return None;
+        }
+        let skip = self.structural_changes.front().map_or(0, |(first, _)| {
+            revision.saturating_add(1).saturating_sub(*first) as usize
+        });
+        Some(
+            self.structural_changes
+                .iter()
+                .skip(skip)
+                .map(|&(_, uid)| uid)
+                .collect(),
+        )
+    }
+
+    fn record_structural_change(&mut self, uid: EntityUid) {
+        self.structural_revision += 1;
+        self.structural_changes
+            .push_back((self.structural_revision, uid));
+        if self.structural_changes.len() > STRUCTURAL_CHANGE_LIMIT {
+            self.structural_changes.pop_front();
+        }
+    }
+
+    /// Enables bounded change tracking for subsequent operations. Returns false if already enabled.
+    /// Obtain a fresh cursor after enabling; no earlier history is implied.
+    pub fn enable_change_journal(&mut self) -> bool {
+        if self.change_journal.is_some() {
+            return false;
+        }
+        self.change_journal = Some(ChangeJournal::new(
+            NEXT_WORLD_ID.fetch_add(1, Ordering::Relaxed),
+        ));
+        true
+    }
+
+    /// Position after all changes observed so far, or `None` if tracking is disabled.
+    pub fn change_cursor(&self) -> Option<ChangeCursor> {
+        self.change_journal.as_ref().map(ChangeJournal::cursor)
+    }
+
+    /// All retained changes strictly after `cursor`, or an explicit history error.
+    /// Records are revision-ordered, not deduplicated by tick. A consumer must establish
+    /// its own safe tick-to-cursor boundary and fall back if it cannot do so. Mutable
+    /// component/resource access and metadata setters conservatively invalidate older
+    /// cursors, even if no write follows. Interior mutations via shared references are
+    /// not detectable: callers must audit those paths and explicitly invalidate them.
+    pub fn changes_since(
+        &self,
+        cursor: ChangeCursor,
+    ) -> Result<Vec<EntityChange>, ChangeHistoryError> {
+        self.change_journal
+            .as_ref()
+            .ok_or(ChangeHistoryError::Disabled)?
+            .since(cursor)
+    }
+
+    fn record_entity_change(&mut self, uid: EntityUid, kind: EntityChangeKind) {
+        if let Some(journal) = &mut self.change_journal {
+            journal.append(
+                || NEXT_WORLD_ID.fetch_add(1, Ordering::Relaxed),
+                self.change_tick,
+                uid,
+                kind,
+            );
+        }
+    }
+
+    /// Marks an opaque or otherwise untracked mutation. Consumers whose cursor precedes
+    /// this barrier receive `Incomplete` and must rescan before adopting a new cursor.
+    /// No effect when change tracking is disabled.
+    pub fn invalidate_change_history(&mut self) {
+        if let Some(journal) = &mut self.change_journal {
+            journal.barrier(|| NEXT_WORLD_ID.fetch_add(1, Ordering::Relaxed));
+        }
     }
 
     /// Network entity identifier, equivalent to `GetNetEntity`.
@@ -252,6 +378,7 @@ impl World {
         if !meta.queued_for_deletion && meta.life_stage != EntityLifeStage::Terminating {
             meta.queued_for_deletion = true;
             self.deletion_queue.push_back(uid);
+            self.record_entity_change(uid, EntityChangeKind::DeletionQueued);
         }
         true
     }
@@ -283,6 +410,7 @@ impl World {
             }
             _ => return false,
         }
+        self.record_entity_change(uid, EntityChangeKind::Terminating);
         self.raise(uid, &mut EntityTerminating);
         let components = self.component_indices(uid);
         for &index in &components {
@@ -309,6 +437,8 @@ impl World {
             }
         }
         self.entities.free(uid);
+        self.record_structural_change(uid);
+        self.record_entity_change(uid, EntityChangeKind::Deleted);
         true
     }
 
@@ -320,7 +450,7 @@ impl World {
     }
 
     fn touch_entity(&mut self, uid: EntityUid) {
-        let tick = self.current_tick;
+        let tick = self.change_tick;
         if let Some(meta) = self.entities.meta_mut(uid) {
             meta.last_modified = tick;
         }
@@ -328,10 +458,27 @@ impl World {
 
     // ── Components ──────────────────────────────────────────────────────────────────────────
 
+    /// Whether inserting this component can run a directed add, init, or startup handler.
+    /// The subscription table is fixed when the world is built.
+    pub fn has_component_install_handlers<C: Component>(&self) -> bool {
+        let Some(index) = self.existing_storage::<C>() else {
+            return false;
+        };
+        self.has_directed_handler::<ComponentAdd>(index)
+            || self.has_directed_handler::<ComponentInit>(index)
+            || self.has_directed_handler::<ComponentStartup>(index)
+    }
+
+    fn has_directed_handler<E: 'static>(&self, index: usize) -> bool {
+        self.bus
+            .directed::<E>()
+            .is_some_and(|handlers| handlers.iter().any(|handler| handler.storage == index))
+    }
+
     /// Adds a component immediately, equivalent to `AddComp`. On an initialized entity, it
     /// receives `ComponentAdd`, `ComponentInit`, and `ComponentStartup`. On an uninitialized one,
     /// it receives only `ComponentAdd`. The addition marks both the component and the entity as
-    /// changed in the current tick.
+    /// changed at the world change tick.
     pub fn add_component<C: Component>(
         &mut self,
         uid: EntityUid,
@@ -351,7 +498,7 @@ impl World {
                 component: std::any::type_name::<C>(),
             });
         }
-        let tick = self.current_tick;
+        let tick = self.change_tick;
         self.typed_mut::<C>(index).insert(
             uid,
             component,
@@ -361,6 +508,8 @@ impl World {
             meta.components.push(index);
             meta.last_modified = tick;
         }
+        self.record_structural_change(uid);
+        self.record_entity_change(uid, EntityChangeKind::ComponentAdded);
 
         self.raise_component_event(uid, index, &mut ComponentAdd);
         if self.stage_at(index, uid) != Some(ComponentLifeStage::Adding) {
@@ -430,11 +579,13 @@ impl World {
             self.raise_component_event(uid, index, &mut ComponentRemove);
         }
         if self.storages[index].remove(uid) {
-            let tick = self.current_tick;
+            let tick = self.change_tick;
             if let Some(meta) = self.entities.meta_mut(uid) {
                 meta.components.retain(|&i| i != index);
                 meta.last_modified = tick;
             }
+            self.record_structural_change(uid);
+            self.record_entity_change(uid, EntityChangeKind::ComponentRemoved);
         }
         true
     }
@@ -473,10 +624,21 @@ impl World {
         self.typed::<C>(index).get(uid)
     }
 
+    /// Resolve a component column once for a batch of read-only lookups.
+    /// The borrow prevents structural changes and SparseSet still checks
+    /// the complete entity generation for every lookup.
+    pub fn reader<'w, C: Component>(&'w self) -> impl Fn(EntityUid) -> Option<&'w C> + 'w {
+        let storage = self.existing_storage::<C>().map(|i| self.typed::<C>(i));
+        move |uid| storage?.get(uid)
+    }
+
     /// Mutably borrows the entity's component `C`. To track the change, call
     /// [`dirty`](World::dirty) or use a [`networked`](crate::networked) component setter.
     pub fn get_mut<C: Component>(&mut self, uid: EntityUid) -> Option<&mut C> {
         let index = self.existing_storage::<C>()?;
+        if self.change_journal.is_some() && self.storages[index].contains(uid) {
+            self.invalidate_change_history();
+        }
         self.typed_mut::<C>(index).get_mut(uid)
     }
 
@@ -488,8 +650,9 @@ impl World {
 
     /// Iterates entities with the component set `Q`. See [`Query`].
     pub fn query<Q: ComponentSet>(&self) -> Query<Q> {
-        let mut storages = Vec::new();
-        for type_id in Q::type_ids() {
+        let types = Q::type_ids();
+        let mut storages = Vec::with_capacity(types.len());
+        for type_id in types {
             match self.storage_by_type.get(&type_id) {
                 Some(&i) => storages.push(i),
                 None => return Query::new(Vec::new(), Vec::new()),
@@ -498,12 +661,16 @@ impl World {
         let Some(&smallest) = storages.iter().min_by_key(|&&i| self.storages[i].len()) else {
             return Query::new(Vec::new(), Vec::new());
         };
-        let snapshot = self.storages[smallest]
-            .entities()
-            .iter()
-            .copied()
-            .filter(|&uid| storages.iter().all(|&s| self.storages[s].contains(uid)))
-            .collect();
+        // The dense list already proves membership in the smallest storage.
+        // Preserve its order and keep every storage for Query::next to recheck
+        // after structural changes. Single-component snapshots are one copy.
+        let mut snapshot = self.storages[smallest].entities().to_vec();
+        for &index in &storages {
+            if index != smallest {
+                let other = &self.storages[index];
+                snapshot.retain(|&uid| other.contains(uid));
+            }
+        }
         Query::new(snapshot, storages)
     }
 
@@ -612,9 +779,27 @@ impl World {
         self.current_tick
     }
 
-    /// Sets the current tick. The simulation loop calls this at the start of each tick.
+    /// Sets the current tick and the change tick. The simulation loop calls this at the start
+    /// of each tick.
     pub fn set_current_tick(&mut self, tick: Tick) {
         self.current_tick = tick;
+        self.change_tick = tick;
+    }
+
+    /// Tick stamped on component changes, spawns and removals. It equals
+    /// [`current_tick`](World::current_tick) unless [`set_change_tick`](World::set_change_tick)
+    /// moved it.
+    pub fn change_tick(&self) -> Tick {
+        self.change_tick
+    }
+
+    /// Stamps later changes with `tick` without changing [`current_tick`](World::current_tick).
+    /// The simulation loop sets the next tick once a tick has built its replication frames:
+    /// a change made between ticks (a console command, a network message handler) belongs to
+    /// the next frame, because a delta from an acknowledged tick only carries changes stamped
+    /// after that tick. The next [`set_current_tick`](World::set_current_tick) resets it.
+    pub fn set_change_tick(&mut self, tick: Tick) {
+        self.change_tick = tick;
     }
 
     /// Delivers deferred events and removes queued entities until both queues are empty.
@@ -633,11 +818,11 @@ impl World {
         }
     }
 
-    /// Marks the whole component as changed, equivalent to `Dirty`. Sets the change tick of
-    /// the component and entity to the current tick and marks every field for per-field deltas.
+    /// Marks the whole component as changed, equivalent to `Dirty`. Stamps the component and
+    /// entity with the world change tick and marks every field for per-field deltas.
     /// Returns `false` if the component is absent.
     pub fn dirty<C: Component>(&mut self, uid: EntityUid) -> bool {
-        let tick = self.current_tick;
+        let tick = self.change_tick;
         let Some(meta) = self
             .existing_storage::<C>()
             .and_then(|i| self.storages[i].meta_mut(uid))
@@ -647,17 +832,18 @@ impl World {
         meta.last_modified = tick;
         meta.last_full_change = tick;
         self.touch_entity(uid);
+        self.record_entity_change(uid, EntityChangeKind::Dirty);
         true
     }
 
     /// Marks individual fields of a component with per-field deltas, equivalent to
-    /// `DirtyField`, and sets the component and entity change ticks to the current tick.
+    /// `DirtyField`, and stamps the component and entity with the world change tick.
     pub fn dirty_fields<C: NetworkedComponent>(
         &mut self,
         uid: EntityUid,
         fields: FieldMask,
     ) -> bool {
-        let tick = self.current_tick;
+        let tick = self.change_tick;
         let Some(meta) = self
             .existing_storage::<C>()
             .and_then(|i| self.storages[i].meta_mut(uid))
@@ -673,6 +859,7 @@ impl World {
             meta.field_ticks[bit] = tick;
         }
         self.touch_entity(uid);
+        self.record_entity_change(uid, EntityChangeKind::Dirty);
         true
     }
 
@@ -729,6 +916,7 @@ impl World {
     /// Inserts a world resource, such as system configuration. The world keeps one instance
     /// per type and returns the previous instance on replacement.
     pub fn insert_resource<R: Send + Sync + 'static>(&mut self, resource: R) -> Option<R> {
+        self.invalidate_change_history();
         self.resources
             .insert(TypeId::of::<R>(), Box::new(resource))
             .map(|old| *old.downcast::<R>().expect("resource type matches the key"))
@@ -741,11 +929,17 @@ impl World {
 
     /// Mutable resource of type `R`.
     pub fn resource_mut<R: Send + Sync + 'static>(&mut self) -> Option<&mut R> {
+        if self.change_journal.is_some() && self.resources.contains_key(&TypeId::of::<R>()) {
+            self.invalidate_change_history();
+        }
         self.resources.get_mut(&TypeId::of::<R>())?.downcast_mut()
     }
 
     /// Removes the resource of type `R` from the world.
     pub fn remove_resource<R: Send + Sync + 'static>(&mut self) -> Option<R> {
+        if self.change_journal.is_some() && self.resources.contains_key(&TypeId::of::<R>()) {
+            self.invalidate_change_history();
+        }
         self.resources
             .remove(&TypeId::of::<R>())
             .map(|old| *old.downcast::<R>().expect("resource type matches the key"))

@@ -71,6 +71,7 @@ pub(crate) struct MapState {
     next_map: u32,
     maps: BTreeMap<MapId, MapEntry>,
     grid_map: HashMap<EntityUid, MapId>,
+    pub(crate) grid_epochs: HashMap<EntityUid, (u64, u64)>,
     pub(crate) spatial: SpatialIndex,
 }
 

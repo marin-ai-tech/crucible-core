@@ -63,6 +63,14 @@ pub type StateSerializer<C> = fn(&StateContext<'_>, &C, FieldSelection) -> Neutr
 type ErasedSerializer =
     Box<dyn Fn(&StateContext<'_>, EntityUid, FieldSelection) -> Option<NeutralValue> + Send + Sync>;
 
+fn erase_serializer<C: Component>(serialize: StateSerializer<C>) -> ErasedSerializer {
+    Box::new(move |ctx, uid, selection| {
+        ctx.world()
+            .get::<C>(uid)
+            .map(|component| serialize(ctx, component, selection))
+    })
+}
+
 /// Component index in [`ReplicatedComponents`].
 pub(crate) type EntryIndex = u16;
 
@@ -72,6 +80,7 @@ pub(crate) struct ReplicatedEntry {
     last_modified: fn(&World, EntityUid) -> Option<Tick>,
     changed_fields: Option<fn(&World, EntityUid, Tick) -> FieldMask>,
     serialize: ErasedSerializer,
+    pub(crate) standard_transform: bool,
 }
 
 impl ReplicatedEntry {
@@ -153,6 +162,21 @@ impl ReplicatedComponents {
         ReplicatedComponents::default()
     }
 
+    pub(crate) fn register_standard_transform(
+        &mut self,
+        registry: &ComponentRegistry,
+    ) -> Result<(), ReplicationError> {
+        self.register_networked::<crucible_map::Transform>(
+            registry,
+            crate::map_states::transform_state,
+        )?;
+        self.entries
+            .last_mut()
+            .expect("just registered")
+            .standard_transform = true;
+        Ok(())
+    }
+
     /// Sets a serializer for a component without per-field deltas. Any change includes
     /// the whole component ([`FieldSelection::All`]).
     pub fn register<C: Component>(
@@ -201,14 +225,23 @@ impl ReplicatedComponents {
             policy: registration.network_policy(),
             last_modified: |world, uid| world.component_last_modified::<C>(uid),
             changed_fields,
-            serialize: Box::new(move |ctx, uid, selection| {
-                ctx.world()
-                    .get::<C>(uid)
-                    .map(|component| serialize(ctx, component, selection))
-            }),
+            serialize: erase_serializer(serialize),
+            standard_transform: false,
         });
         self.by_type.insert(TypeId::of::<C>(), index);
         Ok(())
+    }
+
+    pub(crate) fn replace_serializer<C: Component>(
+        &mut self,
+        serialize: StateSerializer<C>,
+    ) -> bool {
+        let Some(&index) = self.by_type.get(&TypeId::of::<C>()) else {
+            return false;
+        };
+        self.entries[usize::from(index)].serialize = erase_serializer(serialize);
+        self.entries[usize::from(index)].standard_transform = false;
+        true
     }
 
     /// Replicated component names in registration order.

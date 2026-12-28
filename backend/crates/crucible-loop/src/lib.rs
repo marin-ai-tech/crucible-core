@@ -54,10 +54,11 @@ pub use rng::{ChaCha8Rng, RngCore, SeedableRng, SimRng};
 pub use round::{
     CampaignState, DEFAULT_ROLE, DEFAULT_RULE_ID, DefaultRule, EmptyEntitySpawn, EventDirector,
     FirstEligibleRule, GameRule, LateAdmissions, LateJoinError, LobbyCountdown, MapSelector,
-    NoMaps, ObjectiveOutcome, Participant, RoundConfig, RoundEndPolicy, RoundEndReason,
-    RoundEndSource, RoundEnded, RoundFlow, RoundPoints, RoundPreparation, RoundPreparationFailure,
-    RoundPreparationHook, RoundRestartCleanup, RoundResultsHook, RoundStarted, RoundStarting,
-    RoundSummary, RuleSelector, SpawnPolicy, TimerRoundEnd, clear_world,
+    NoMaps, ObjectiveOutcome, Participant, PreparedRoundMaps, RoundConfig, RoundEndPolicy,
+    RoundEndReason, RoundEndSource, RoundEnded, RoundFlow, RoundPoints, RoundPreparation,
+    RoundPreparationFailure, RoundPreparationHook, RoundRestartCleanup, RoundResultsHook,
+    RoundStarted, RoundStarting, RoundSummary, RuleSelector, SpawnPolicy, TimerRoundEnd,
+    clear_world,
 };
 pub use schedule::EveryN;
 pub use time::{SimTime, TimerId, Timers, WorldTimeExt};

@@ -16,6 +16,7 @@ crucible-ext = { workspace = true }
 saphyr-parser = "=0.3.4"
 # Licensed under MIT OR Apache-2.0. SS14 maps encode chunk tiles as base64.
 base64 = "0.22.1"
+sha2 = "0.10"
 
 [dev-dependencies]
 # Fixture extensions for the void policy scenario on an assembled server.

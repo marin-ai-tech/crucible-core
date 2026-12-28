@@ -3,14 +3,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crucible_ecs::{EntityUid, NetEntity, System, SystemInit, World};
+use crucible_ecs::{EntityUid, NetEntity, System, SystemInit, Tick, World};
 use crucible_ext::{CoreModule, RegisterContext};
 use crucible_loop::{CurrentRoundPhase, RoundPhase, RoundPhaseChanged, TickPhase};
-use crucible_players::{NetUserId, PlayerControlled, PlayerDetached, Players, SessionStatus};
+use crucible_players::{
+    ConnectionId, NetUserId, PlayerControlled, PlayerDetached, Players, SessionStatus,
+};
 
+use crate::round_inputs::{Dispatch, RoundInputs};
 use crate::{
-    ButtonState, ClientEvent, InputCommand, InputPayload, NetEvents, PlayerUpdate,
-    ReplicatedComponents, Replication, ReplicationConfig, register_map_states,
+    ButtonState, ClientEvent, InputCommand, InputControl, InputPayload, NetCoordinates, NetEvents,
+    PlayerInput, PlayerUpdate, ReplicatedComponents, Replication, ReplicationConfig,
+    register_map_states,
 };
 
 /// ID used for the replication module in an integration manifest.
@@ -27,15 +31,52 @@ pub struct InputCommandReceived {
     pub target: Option<NetEntity>,
     /// Fractional position within the input tick.
     pub sub_tick: u16,
+    /// Client simulation tick carried by the input packet.
+    pub client_tick: Tick,
     /// Command sequence number.
     pub sequence: u32,
+    /// Checked connection and control evidence captured when the command was queued.
+    pub origin: Option<(ConnectionId, InputControl)>,
     /// The command arrived after its client tick.
     pub late: bool,
+}
+
+/// An admitted targetless Use press carrying a coordinate relative to its network parent.
+/// Consumers must validate the coordinate and the current authority for their action.
+#[derive(Debug)]
+pub struct FloorUseReceived {
+    coordinates: NetCoordinates,
+    origin: (ConnectionId, InputControl),
+}
+
+impl FloorUseReceived {
+    /// Point and reference frame accepted by the adapter.
+    pub fn coordinates(&self) -> NetCoordinates {
+        self.coordinates
+    }
+
+    /// Session binding carried through the ordinary input queue.
+    pub fn origin(&self) -> (ConnectionId, InputControl) {
+        self.origin
+    }
+}
+
+/// A request from an authenticated adapter before it enters the ordered input queue.
+/// The game handler supplies server-owned event data and accepts it for dispatch.
+pub struct BoundClientEventPreparing {
+    pub event: ClientEvent,
+    pub origin: (ConnectionId, InputControl),
+    pub source_tick: Tick,
+    pub accepted: bool,
 }
 
 /// An accepted client request sent to the controlled entity.
 pub struct ClientEventReceived {
     pub event: ClientEvent,
+    /// Original checked connection and control binding, present only for bound input.
+    pub origin: Option<(ConnectionId, InputControl)>,
+    /// True after a cooperating dispatcher claims this context selection.
+    pub context_handled: bool,
 }
 
 /// Shared replication model in a world resource. Adapters submit input and acknowledgments here.
@@ -142,7 +183,9 @@ fn release_buttons(world: &mut World, entity: EntityUid, buttons: BTreeSet<Arc<s
                 state: ButtonState::Up,
                 target: None,
                 sub_tick: u16::MAX,
+                client_tick: world.current_tick(),
                 sequence: 0,
+                origin: None,
                 late: false,
             },
         );
@@ -177,14 +220,35 @@ fn input_phase(world: &mut World, _dt: f32) {
     let Some(model) = world.resource::<ReplicationState>().cloned() else {
         return;
     };
-    let due = model.lock().take_due_inputs(world.current_tick());
-    for input in due {
+    let due = model.lock().take_due_for_dispatch(world.current_tick());
+    if let Some(entries) = RoundInputs::playback_tick(world, !due.is_empty()) {
+        for entry in entries {
+            match entry.resolve(world) {
+                Ok(dispatch) => apply_input(world, dispatch),
+                Err(error) => {
+                    RoundInputs::reject_replayed_input(world, error);
+                    break;
+                }
+            }
+        }
+        return;
+    }
+    for (input, assignment_connection) in due {
         let entity: Option<EntityUid> = world
             .resource::<Players>()
             .and_then(|players| players.session(&input.user))
             .filter(|session| {
                 session.status() == SessionStatus::InGame
                     && input.connection.is_none_or(|id| session.connection() == id)
+                    && input.assignment.is_none_or(|assignment| {
+                        session.entity() == Some(assignment.entity)
+                            && session.control_generation() == assignment.generation
+                            && !world.terminating_or_deleted(assignment.entity)
+                            && world
+                                .resource::<CurrentRoundPhase>()
+                                .map(|phase| phase.round)
+                                == assignment.round
+                    })
                     && input.control.is_none_or(|control| {
                         session.entity() == Some(control.entity)
                             && session.control_generation() == control.generation
@@ -198,25 +262,113 @@ fn input_phase(world: &mut World, _dt: f32) {
         let Some(entity) = entity else {
             continue;
         };
-        match input.input.payload {
-            InputPayload::Command(command) => {
-                if input.control.is_some_and(|control| control.track_held) {
-                    track_held(world, &input.user, entity, &command);
-                }
+        // The session, entity, generation and round matched the captured
+        // assignment above. A connection added after enqueue grants no origin.
+        let origin = input.connection.zip(input.control).or_else(|| {
+            let (assignment, connection) = input.assignment.zip(assignment_connection)?;
+            let round = assignment.round?;
+            let phase = world.resource::<CurrentRoundPhase>()?;
+            if input.connection != Some(connection) || phase.phase != RoundPhase::InRound {
+                return None;
+            }
+            Some((
+                connection,
+                InputControl {
+                    entity: assignment.entity,
+                    generation: assignment.generation,
+                    round,
+                    track_held: false,
+                },
+            ))
+        });
+        let view_delay_ms = crate::ViewDelays::get(world, &input.user);
+        let dispatch = Dispatch {
+            user: input.user,
+            actor: entity,
+            input: input.input,
+            origin,
+            late: input.late,
+            track_held: input.control.is_some_and(|control| control.track_held),
+            view_delay_ms,
+        };
+        RoundInputs::record(world, &dispatch);
+        apply_input(world, dispatch);
+    }
+}
+
+fn apply_input(world: &mut World, dispatch: Dispatch) {
+    let Dispatch {
+        user,
+        actor,
+        input,
+        origin,
+        late,
+        track_held: hold,
+        view_delay_ms,
+    } = dispatch;
+    // The rules that target a moving entity may look at it where this player saw it.
+    let view = view_delay_ms.map(|delay_ms| crate::InputView {
+        actor,
+        client_tick: input.client_tick,
+        delay_ms,
+    });
+    crate::with_input_view(world, view, |world| {
+        dispatch_payload(world, &user, actor, input, origin, late, hold);
+    });
+}
+
+fn dispatch_payload(
+    world: &mut World,
+    user: &NetUserId,
+    actor: EntityUid,
+    input: PlayerInput,
+    origin: Option<(ConnectionId, InputControl)>,
+    late: bool,
+    hold: bool,
+) {
+    match input.payload {
+        InputPayload::Command(command) => {
+            if hold {
+                track_held(world, user, actor, &command);
+            }
+            let floor_use = origin.zip(command.coordinates).filter(|_| {
+                command.function.as_ref() == "Use"
+                    && command.state == ButtonState::Down
+                    && command.target.is_none_or(|target| target.raw() == 0)
+            });
+            world.raise(
+                actor,
+                &mut InputCommandReceived {
+                    function: command.function,
+                    state: command.state,
+                    target: command.target,
+                    sub_tick: input.sub_tick,
+                    client_tick: input.client_tick,
+                    sequence: input.sequence,
+                    origin,
+                    late,
+                },
+            );
+            if let Some((origin, coordinates)) = floor_use
+                && !world.terminating_or_deleted(actor)
+            {
                 world.raise(
-                    entity,
-                    &mut InputCommandReceived {
-                        function: command.function,
-                        state: command.state,
-                        target: command.target,
-                        sub_tick: input.input.sub_tick,
-                        sequence: input.input.sequence,
-                        late: input.late,
+                    actor,
+                    &mut FloorUseReceived {
+                        coordinates,
+                        origin,
                     },
                 );
             }
-            InputPayload::Event(event) => world.raise(entity, &mut ClientEventReceived { event }),
         }
+        InputPayload::Event(event) => world.raise(
+            actor,
+            &mut ClientEventReceived {
+                event,
+                origin,
+                context_handled: false,
+            },
+        ),
     }
 }
 

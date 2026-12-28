@@ -18,7 +18,7 @@ flowchart TD
 
 `crucible-ecs` stores entities and components and builds a world from registered components and systems. The `networked` attribute from `crucible-ecs-macros` generates per-field replication masks and setters. `crucible-proto` parses and validates typed prototypes, including component definitions and inheritance. `crucible-loc` resolves localization entries.
 
-`crucible-map` loads tile definitions and map entities, tracks grids and transforms, and provides spatial queries. The [map-loading example](examples/load-a-map.md) shows the path from YAML fixtures to the world.
+`crucible-map` loads tile definitions and map entities, tracks grids and transforms, and provides spatial queries. Maps can carry gravity, pause and lighting flags, and authored rooms; a host can parse a map, list the prototypes it needs and admit it before loading. The [map-loading example](examples/load-a-map.md) shows the path from YAML fixtures to the world.
 
 ## Simulation ticks
 
@@ -44,10 +44,10 @@ See [the phase-by-phase walkthrough](simulation-loop.md) for the inputs and outp
 
 ## Integration and testing
 
-`crucible-ext` registers engine modules and assembles their configuration. `crucible-players` manages sessions and player profiles. `crucible-replication` produces per-player state and visibility data for the transport layer. `crucible-testkit` provides fixtures and virtual clients for headless scenarios.
+`crucible-ext` registers engine modules and assembles their configuration. `crucible-players` manages sessions and player profiles. `crucible-replication` produces per-player state and visibility data for the transport layer, and gives rules the moment a player acted for lag compensation. `crucible-testkit` provides fixtures and virtual clients for headless scenarios.
 
 ## Administration
 
-`crucible-admin` in `backend/apps/admin` is a separate application, not a library that the simulation depends on. It starts a host as a child process, serves a loopback dashboard, and reads the SQLite tick history that a host writes through its `collector` module. With the Python tools in `tools/plugin-preflight`, it verifies and selects signed plugin packages in a store. The workspace includes no plugin host, so loading a selected package is the job of the host. See [Administrator client](admin.md).
+`crucible-admin` in `backend/apps/admin` is a separate application, not a library that the simulation depends on. It starts a host as a child process, serves a loopback dashboard, and reads the SQLite tick history that a host writes through its `collector` module. With the Python tools in `tools/plugin-preflight`, it verifies and selects signed plugin packages in a store, and its Director panel shows and steers a round director that the host runs. The workspace includes no plugin host, so loading a selected package is the job of the host. See [Administrator client](admin.md).
 
 See [the versioning policy](../../VERSIONING.md) for the scope of the compatibility contract.

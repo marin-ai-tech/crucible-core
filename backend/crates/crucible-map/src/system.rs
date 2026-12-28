@@ -1,8 +1,8 @@
 //! Map component registration and hierarchy maintenance during deletion.
 
 use crucible_ecs::{
-    ComponentRegistration, ComponentRemove, EntityTerminating, EntityUid, NetworkPolicy,
-    RegistryError, System, SystemInit, World, WorldBuilder,
+    ComponentAdd, ComponentRegistration, ComponentRemove, EntityTerminating, EntityUid,
+    NetworkPolicy, RegistryError, System, SystemInit, World, WorldBuilder,
 };
 
 use crate::grid::{Map, MapGrid};
@@ -50,6 +50,7 @@ impl System for MapSystem {
             transform::detach(world, uid)
         });
         init.subscribe::<Map, ComponentRemove, _>(on_map_remove);
+        init.subscribe::<MapGrid, ComponentAdd, _>(on_grid_add);
         init.subscribe::<MapGrid, ComponentRemove, _>(on_grid_remove);
     }
 }
@@ -70,6 +71,21 @@ fn on_map_remove(world: &mut World, uid: EntityUid, _: &mut ComponentRemove) {
     }
 }
 
+/// Identifies the current grid component lifetime, including same-tick remove/add pairs.
+pub fn grid_epoch(world: &World, uid: EntityUid) -> Option<(u64, u64)> {
+    state::get(world)?.grid_epochs.get(&uid).copied()
+}
+
+fn on_grid_add(world: &mut World, uid: EntityUid, _: &mut ComponentAdd) {
+    // World records the structural change before dispatching ComponentAdd.
+    let epoch = world.structural_cursor();
+    if world.has::<MapGrid>(uid) {
+        state::get_mut(world).grid_epochs.insert(uid, epoch);
+    }
+}
+
 fn on_grid_remove(world: &mut World, uid: EntityUid, _: &mut ComponentRemove) {
-    state::get_mut(world).remove_grid(uid);
+    let maps = state::get_mut(world);
+    maps.grid_epochs.remove(&uid);
+    maps.remove_grid(uid);
 }

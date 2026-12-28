@@ -11,7 +11,7 @@ This example adds a tick counter as a core module. The host loads the `demo` ext
 [Download and verify](user-guide.md#verify-a-release-download) the source archive, then extract it into `$HOME/src/crucible-core`. Create the host beside that directory.
 
 ```sh
-version=0.2.1
+version=0.3.0
 mkdir -p "$HOME/src/crucible-core"
 tar -xzf "crucible-core-$version.tar.gz" --strip-components=1 -C "$HOME/src/crucible-core"
 mkdir -p "$HOME/src/crucible-demo-host/src"
@@ -39,13 +39,13 @@ crucible-ext = { path = "../crucible-core/backend/crates/crucible-ext" }
 [extension]
 id = "demo"
 version = "0.1.0"
-core = "^0.2"
+core = "^0.3"
 
 [modules]
 require = ["tick-counter"]
 ```
 
-`core` is the range of Crucible Core versions that the extension supports, written as a Cargo-style SemVer requirement. At launch, the launcher compares it with `crucible_ext::CORE_VERSION`, the version of the core libraries built into the host. For a `0.x` version, a caret range covers one minor series: `^0.2` accepts 0.2.0 and every later 0.2 patch release, but rejects 0.1.x and 0.3.0. A range matches a prerelease such as `0.3.0-rc.1` only when the range itself names a prerelease of 0.3.0. If the version does not match, `Launcher::launch` returns `LaunchError::IncompatibleCore` in the resolution phase before anything is registered, and the message names the extension, the required range, and the core version, for example ``extension `demo` requires core version ^0.2, but this build has 0.3.0``. When you move an extension to a new minor version, verify it against that release before you widen or change the range.
+`core` is the range of Crucible Core versions that the extension supports, written as a Cargo-style SemVer requirement. At launch, the launcher compares it with `crucible_ext::CORE_VERSION`, the version of the core libraries built into the host. For a `0.x` version, a caret range covers one minor series: `^0.3` accepts 0.3.0 and every later 0.3 patch release, but rejects 0.2.x and 0.4.0. A range matches a prerelease such as `0.4.0-rc.1` only when the range itself names a prerelease of 0.4.0. If the version does not match, `Launcher::launch` returns `LaunchError::IncompatibleCore` in the resolution phase before anything is registered, and the message names the extension, the required range, and the core version, for example ``extension `demo` requires core version ^0.2, but this build has 0.3.0``. When you move an extension to a new minor version, verify it against that release before you widen or change the range.
 
 ### `src/main.rs`
 

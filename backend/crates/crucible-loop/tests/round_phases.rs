@@ -143,12 +143,16 @@ impl GameRule for TimedRule {
             player: None,
             objective: "hold".to_owned(),
             completed: true,
+            private_role_name: None,
+            description: None,
         }];
         if let Some(leader) = participants.iter().find(|p| p.role == "leader") {
             out.push(ObjectiveOutcome {
                 player: Some(leader.player.clone()),
                 objective: "lead".to_owned(),
                 completed: false,
+                private_role_name: None,
+                description: None,
             });
         }
         out

@@ -4,8 +4,163 @@
 mod common;
 
 use common::{Bench, Flag, Label, Speed, Stats, component_names};
-use crucible_ecs::Tick;
-use crucible_map::{Vec2, set_world_position};
+use crucible_ecs::{NetEntity, Tick};
+use crucible_map::{Map, Tile, Vec2, Vector2i, create_grid, set_tile, set_world_position};
+use crucible_replication::{NeutralValue, PlayerStateFrame};
+
+fn grid_chunk_types(frame: &PlayerStateFrame, grid: NetEntity) -> Vec<i64> {
+    let state = frame.entity(grid).expect("grid state");
+    let component = state.component("MapGrid").expect("MapGrid state");
+    let Some(NeutralValue::List(chunks)) = component.value.field("chunks") else {
+        panic!("missing chunk state: {component:?}");
+    };
+    assert_eq!(chunks.len(), 1, "one independent chunk on this grid");
+    assert_eq!(chunks[0].field("x"), Some(&NeutralValue::Int(0)));
+    assert_eq!(chunks[0].field("y"), Some(&NeutralValue::Int(0)));
+    let Some(NeutralValue::List(types)) = chunks[0].field("type_ids") else {
+        panic!("missing tile types");
+    };
+    types
+        .iter()
+        .map(|value| match value {
+            NeutralValue::Int(value) => *value,
+            other => panic!("unexpected tile type {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn two_grid_deltas_survive_dropped_ack_empty_chunk_and_full_recovery() {
+    let mut b = Bench::new();
+    let body_a = b.spawn(0.0, 0.0);
+    let body_b = b.spawn(1.0, 0.0);
+    let map_id = b.world.get::<Map>(b.map).unwrap().map_id();
+    let grid_a = create_grid(&mut b.world, map_id, Vec2::new(-4.0, 0.0)).unwrap();
+    let grid_b = create_grid(&mut b.world, map_id, Vec2::new(4.0, 0.0)).unwrap();
+    let net_a = b.net(grid_a);
+    let net_b = b.net(grid_b);
+    let at = Vector2i::new(0, 0);
+    let tile = |type_id| Tile {
+        type_id,
+        flags: 0,
+        variant: 0,
+        rotation_mirroring: 0,
+    };
+    set_tile(&mut b.world, grid_a, at, tile(1)).unwrap();
+    set_tile(&mut b.world, grid_b, at, tile(2)).unwrap();
+    let a = b.player("a", Some(body_a));
+    let other = b.player("b", Some(body_b));
+    let frames = b.finish_tick();
+    for user in [&a, &other] {
+        assert_eq!(grid_chunk_types(&frames[user].frame, net_a)[0], 1);
+        assert_eq!(grid_chunk_types(&frames[user].frame, net_b)[0], 2);
+    }
+    b.ack(&a);
+    b.ack(&other);
+
+    b.next_tick();
+    set_tile(&mut b.world, grid_a, at, Tile::EMPTY).unwrap();
+    set_tile(&mut b.world, grid_b, at, tile(3)).unwrap();
+    let frames = b.finish_tick();
+    for user in [&a, &other] {
+        assert!(
+            grid_chunk_types(&frames[user].frame, net_a)
+                .iter()
+                .all(|&v| v == 0)
+        );
+        assert_eq!(grid_chunk_types(&frames[user].frame, net_b)[0], 3);
+    }
+    b.ack(&a);
+    // The second viewer loses the frame and does not acknowledge it.
+    let retry = b.step();
+    assert_eq!(retry[&a].frame.from_tick, Tick(2));
+    assert_eq!(retry[&other].frame.from_tick, Tick(1));
+    assert!(
+        grid_chunk_types(&retry[&other].frame, net_a)
+            .iter()
+            .all(|&v| v == 0)
+    );
+    assert_eq!(grid_chunk_types(&retry[&other].frame, net_b)[0], 3);
+    assert!(
+        retry[&a]
+            .frame
+            .entity(net_a)
+            .and_then(|s| s.component("MapGrid"))
+            .is_none()
+    );
+    assert!(
+        retry[&a]
+            .frame
+            .entity(net_b)
+            .and_then(|s| s.component("MapGrid"))
+            .is_none()
+    );
+    b.ack(&a);
+    b.ack(&other);
+
+    b.next_tick();
+    set_tile(&mut b.world, grid_a, at, tile(4)).unwrap();
+    let recreated = b.finish_tick();
+    for user in [&a, &other] {
+        assert_eq!(grid_chunk_types(&recreated[user].frame, net_a)[0], 4);
+        assert!(
+            recreated[user]
+                .frame
+                .entity(net_b)
+                .and_then(|s| s.component("MapGrid"))
+                .is_none()
+        );
+    }
+    b.ack(&a);
+    b.ack(&other);
+
+    assert!(b.replication.request_full_state(&other));
+    let recovered = b.step();
+    assert!(recovered[&other].frame.is_full());
+    assert_eq!(grid_chunk_types(&recovered[&other].frame, net_a)[0], 4);
+    assert_eq!(grid_chunk_types(&recovered[&other].frame, net_b)[0], 3);
+}
+
+/// An ACK for a tick does not identify a unique journal revision within that tick.
+#[test]
+fn ack_and_same_tick_journal_boundaries_remain_explicit() {
+    use crucible_ecs::{ChangeHistoryError, EntityChangeKind};
+
+    let mut b = Bench::new();
+    let body = b.spawn(0.0, 0.0);
+    let thing = b.spawn(1.0, 0.0);
+    b.world.add_component(thing, Stats::default()).unwrap();
+    let user = b.player("same-tick", Some(body));
+    b.world.enable_change_journal();
+    let before_frame = b.world.change_cursor().unwrap();
+    b.finish_tick();
+    b.ack(&user);
+    // Another marked change after the frame has the same tick as its ACK.
+    assert!(b.world.dirty::<Stats>(thing));
+    let changes = b.world.changes_since(before_frame).unwrap();
+    assert!(
+        changes
+            .iter()
+            .any(|c| c.entity == thing && c.tick == Tick(1) && c.kind == EntityChangeKind::Dirty)
+    );
+    let before_opaque = b.world.change_cursor().unwrap();
+    b.world.get_mut::<Stats>(thing).unwrap().level = 7;
+    assert_eq!(
+        b.world.changes_since(before_opaque),
+        Err(ChangeHistoryError::Incomplete)
+    );
+
+    assert!(b.replication.request_full_state(&user));
+    assert!(!b.replication.acknowledge(&user, Tick(1)));
+    let full = b.step();
+    let state = full[&user].frame.entity(b.net(thing)).unwrap();
+    assert!(state.full);
+    assert_eq!(
+        state.component("Stats").unwrap().value.field("level"),
+        Some(&crucible_replication::NeutralValue::Int(7))
+    );
+    assert!(b.replication.acknowledge(&user, Tick(2)));
+}
 
 /// Scenario: only changed state is sent.
 #[test]
@@ -103,6 +258,80 @@ fn full_state_request() {
     let ups = b.step();
     assert!(!ups[&a].frame.is_full());
     assert!(ups[&a].frame.is_empty());
+}
+
+/// Neutral replication only: this does not assert any foreign wire metadata.
+#[test]
+fn two_viewers_reenter_and_ack_full_states_independently() {
+    let assert_body = |state: &crucible_replication::EntityState| {
+        assert!(state.full);
+        let set = state.component_set.as_ref().expect("full component set");
+        assert_eq!(set.len(), 2);
+        assert!(set.iter().any(|name| name.as_ref() == "Transform"));
+        assert!(set.iter().any(|name| name.as_ref() == "Stats"));
+        assert_eq!(component_names(state), vec!["Transform", "Stats"]);
+    };
+    let mut b = Bench::new();
+    let body_a = b.spawn(0.0, 0.0);
+    let body_b = b.spawn(1.0, 0.0);
+    b.world.add_component(body_a, Stats::default()).unwrap();
+    b.world.add_component(body_b, Stats::default()).unwrap();
+    let net_a = b.net(body_a);
+    let net_b = b.net(body_b);
+    let a = b.player("a", Some(body_a));
+    let other = b.player("b", Some(body_b));
+
+    b.finish_tick();
+    b.ack(&a);
+    b.ack(&other);
+    b.next_tick();
+    set_world_position(&mut b.world, body_b, Vec2::new(40.0, 0.0)).unwrap();
+    let exited = b.finish_tick();
+    assert!(exited[&a].frame.left_view.contains(&net_b));
+    assert!(exited[&other].frame.left_view.contains(&net_a));
+    b.ack(&a);
+    b.ack(&other);
+
+    b.next_tick();
+    set_world_position(&mut b.world, body_b, Vec2::new(1.0, 0.0)).unwrap();
+    let entered = b.finish_tick();
+    for (viewer, foreign) in [(&a, net_b), (&other, net_a)] {
+        let state = entered[viewer]
+            .frame
+            .entity(foreign)
+            .expect("reentered body");
+        assert_body(state);
+    }
+    b.ack(&a);
+    b.ack(&other);
+
+    assert!(b.replication.request_full_state(&a));
+    assert!(b.replication.request_full_state(&other));
+    let requested = b.step();
+    for viewer in [&a, &other] {
+        assert!(requested[viewer].frame.is_full());
+        assert!(requested[viewer].frame.reliable);
+        for net in [net_a, net_b] {
+            let state = requested[viewer].frame.entity(net).expect("visible body");
+            assert_body(state);
+        }
+    }
+    b.ack(&a);
+    let retried = b.step();
+    assert!(!retried[&a].frame.is_full());
+    assert!(retried[&other].frame.is_full());
+    for net in [net_a, net_b] {
+        let state = retried[&other]
+            .frame
+            .entity(net)
+            .expect("unacknowledged body");
+        assert_body(state);
+    }
+    b.ack(&a);
+    b.ack(&other);
+    let settled = b.step();
+    assert!(!settled[&a].frame.is_full());
+    assert!(!settled[&other].frame.is_full());
 }
 
 /// Scenario: acknowledgments fall behind.

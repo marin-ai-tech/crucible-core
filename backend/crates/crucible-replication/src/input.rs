@@ -9,6 +9,11 @@
 //! late input during the current tick.
 //! Resending an already accepted sequence does not apply the input again.
 //! Events from an ordered transport without numbers leave the acknowledgment unchanged.
+//! An adapter that delivers one player's input over lanes that may overtake each other (for
+//! example movement on an unreliable lane and actions on a reliable one) takes every sequence
+//! at most once itself and switches the player to reordered input ([`InputBuffer::allow_reordering`]): an
+//! older sequence that arrives after a newer one was processed is then applied late instead of
+//! being refused.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
@@ -39,7 +44,7 @@ pub struct NetCoordinates {
 /// Command for an action such as movement or interaction.
 ///
 /// Actions use names such as `"MoveUp"` and `"Use"`. The adapter handles numeric
-/// IDs such as Robust's `KeyFunctionId` or CWP message IDs.
+/// IDs such as Robust's `KeyFunctionId` or its own protocol's message IDs.
 #[derive(Clone, PartialEq, Debug)]
 pub struct InputCommand {
     /// Input action name.
@@ -93,6 +98,15 @@ pub struct InputControl {
     pub track_held: bool,
 }
 
+/// Session assignment captured when an adapter accepts input, independently of round phase.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct InputAssignment {
+    pub entity: EntityUid,
+    pub generation: u64,
+    /// The current round number, or `None` when no round resource exists.
+    pub round: Option<u32>,
+}
+
 /// Input ready to apply on the current tick.
 #[derive(Clone, PartialEq, Debug)]
 pub struct DueInput {
@@ -102,6 +116,8 @@ pub struct DueInput {
     pub connection: Option<ConnectionId>,
     /// Optional assignment restriction for prepared input.
     pub control: Option<InputControl>,
+    /// Optional session assignment captured at admission.
+    pub assignment: Option<InputAssignment>,
     /// Input data.
     pub input: PlayerInput,
     /// Whether the client tick is earlier than the application tick.
@@ -120,19 +136,30 @@ pub enum InputReceipt {
 #[derive(Default)]
 struct UserInputs {
     connection: Option<ConnectionId>,
-    queue: BTreeMap<(Tick, u32), (PlayerInput, Option<InputControl>)>,
-    ordered: VecDeque<PlayerInput>,
+    queue: BTreeMap<(Tick, u32), QueuedInput>,
+    ordered: VecDeque<QueuedInput>,
     last_processed: u32,
+    /// The adapter deduplicates; a sequence below `last_processed` is still new.
+    reordered: bool,
+}
+
+struct QueuedInput {
+    input: PlayerInput,
+    control: Option<InputControl>,
+    assignment: Option<InputAssignment>,
+    // A first connection binding can occur while the command is already queued.
+    assignment_connection: Option<ConnectionId>,
+    cancelled: bool,
 }
 
 impl UserInputs {
     fn is_duplicate(&self, sequence: u32) -> bool {
-        sequence <= self.last_processed
+        (!self.reordered && sequence <= self.last_processed)
             || self.queue.keys().any(|&(_, pending)| pending == sequence)
             || self
                 .ordered
                 .iter()
-                .any(|pending| pending.sequence == sequence)
+                .any(|pending| pending.input.sequence == sequence)
     }
 }
 
@@ -159,10 +186,19 @@ impl InputBuffer {
         inputs.connection = Some(connection);
     }
 
+    /// Lets the player's input arrive out of sequence order: a sequence at or below the last
+    /// processed one is queued (and applied late) unless it is still buffered. The adapter must
+    /// then take every sequence at most once itself. The acknowledgement stays the highest
+    /// processed sequence. Binding the player to another connection
+    /// (`Replication::set_input_connection`) clears it with the rest of the player's input state.
+    pub fn allow_reordering(&mut self, user: &NetUserId) {
+        self.users.entry(user.clone()).or_default().reordered = true;
+    }
+
     /// Accepts player input. A sequence already processed or buffered leaves the buffer unchanged
     /// and returns [`InputReceipt::Duplicate`].
     pub fn push(&mut self, user: &NetUserId, input: PlayerInput) -> InputReceipt {
-        self.push_with_control(user, input, None)
+        self.push_scoped(user, input, None, None)
     }
 
     pub(crate) fn push_with_control(
@@ -171,14 +207,63 @@ impl InputBuffer {
         input: PlayerInput,
         control: Option<InputControl>,
     ) -> InputReceipt {
+        self.push_scoped(user, input, control, None)
+    }
+
+    pub(crate) fn push_scoped(
+        &mut self,
+        user: &NetUserId,
+        input: PlayerInput,
+        control: Option<InputControl>,
+        assignment: Option<InputAssignment>,
+    ) -> InputReceipt {
         let inputs = self.users.entry(user.clone()).or_default();
         if inputs.is_duplicate(input.sequence) {
             return InputReceipt::Duplicate;
         }
-        inputs
-            .queue
-            .insert((input.client_tick, input.sequence), (input, control));
+        inputs.queue.insert(
+            (input.client_tick, input.sequence),
+            QueuedInput {
+                input,
+                control,
+                assignment,
+                assignment_connection: assignment.and(inputs.connection),
+                cancelled: false,
+            },
+        );
         InputReceipt::Queued
+    }
+
+    /// Mark one queued bound non-held command as cancelled. Keep its sequence until its
+    /// scheduled tick so retries remain duplicates and acknowledgement order is unchanged.
+    pub(crate) fn cancel_bound(
+        &mut self,
+        user: &NetUserId,
+        connection: ConnectionId,
+        sequence: u32,
+        control: InputControl,
+    ) -> bool {
+        let Some(inputs) = self.users.get_mut(user) else {
+            return false;
+        };
+        if inputs.connection != Some(connection) || control.track_held {
+            return false;
+        }
+        let Some(queued) = inputs
+            .queue
+            .values_mut()
+            .find(|queued| queued.input.sequence == sequence)
+        else {
+            return false;
+        };
+        if queued.cancelled
+            || queued.control != Some(control)
+            || !matches!(queued.input.payload, InputPayload::Command(_))
+        {
+            return false;
+        }
+        queued.cancelled = true;
+        true
     }
 
     pub(crate) fn push_ordered_event(
@@ -187,16 +272,23 @@ impl InputBuffer {
         tick: Tick,
         sequence: u32,
         event: ClientEvent,
+        control: Option<InputControl>,
     ) -> InputReceipt {
         let inputs = self.users.entry(user.clone()).or_default();
         if sequence != 0 && inputs.is_duplicate(sequence) {
             return InputReceipt::Duplicate;
         }
-        inputs.ordered.push_back(PlayerInput {
-            client_tick: tick,
-            sub_tick: 0,
-            sequence,
-            payload: InputPayload::Event(event),
+        inputs.ordered.push_back(QueuedInput {
+            input: PlayerInput {
+                client_tick: tick,
+                sub_tick: 0,
+                sequence,
+                payload: InputPayload::Event(event),
+            },
+            control,
+            assignment: None,
+            assignment_connection: None,
+            cancelled: false,
         });
         InputReceipt::Queued
     }
@@ -206,6 +298,17 @@ impl InputBuffer {
     /// sequence number, followed by ordered-channel events in delivery order.
     /// Drained input is marked processed.
     pub fn take_due(&mut self, tick: Tick) -> Vec<DueInput> {
+        self.take_due_for_dispatch(tick)
+            .into_iter()
+            .map(|(due, _)| due)
+            .collect()
+    }
+
+    /// Retains the connection associated with an assignment when it was queued.
+    pub(crate) fn take_due_for_dispatch(
+        &mut self,
+        tick: Tick,
+    ) -> Vec<(DueInput, Option<ConnectionId>)> {
         let mut users: Vec<&NetUserId> = self.users.keys().collect();
         users.sort();
         let users: Vec<NetUserId> = users.into_iter().cloned().collect();
@@ -220,22 +323,34 @@ impl InputBuffer {
             let ready_ordered = inputs
                 .ordered
                 .iter()
-                .take_while(|event| event.client_tick <= tick)
+                .take_while(|event| event.input.client_tick <= tick)
                 .count();
-            for (input, control) in due.into_values().chain(
-                inputs
-                    .ordered
-                    .drain(..ready_ordered)
-                    .map(|input| (input, None)),
-            ) {
-                inputs.last_processed = inputs.last_processed.max(input.sequence);
-                out.push(DueInput {
-                    user: user.clone(),
-                    connection: inputs.connection,
-                    control,
-                    late: input.client_tick < tick,
+            for queued in due
+                .into_values()
+                .chain(inputs.ordered.drain(..ready_ordered))
+            {
+                let QueuedInput {
                     input,
-                });
+                    control,
+                    assignment,
+                    assignment_connection,
+                    cancelled,
+                } = queued;
+                inputs.last_processed = inputs.last_processed.max(input.sequence);
+                if cancelled {
+                    continue;
+                }
+                out.push((
+                    DueInput {
+                        user: user.clone(),
+                        connection: inputs.connection,
+                        control,
+                        assignment,
+                        late: input.client_tick < tick,
+                        input,
+                    },
+                    assignment_connection,
+                ));
             }
         }
         out

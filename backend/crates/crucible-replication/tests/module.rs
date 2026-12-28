@@ -11,15 +11,17 @@ use crucible_physics::ecs::{PhysicsModule, tile_fields};
 use crucible_physics::{InputMover, MoveButtons};
 use crucible_players::{ConnectionId, DisconnectReason, NetUserId, PlayerManager, Players};
 use crucible_replication::{
-    ButtonState, InputCommand, InputCommandReceived, InputControl, InputPayload, InputReceipt,
-    OutgoingUpdates, PlayerInput, ReplicationModule, ReplicationState,
+    ButtonState, ClientEvent, ClientEventReceived, InputAssignment, InputCommand,
+    InputCommandReceived, InputControl, InputPayload, InputReceipt, InputView, NeutralValue,
+    OutgoingUpdates, PlayerInput, ReplicationModule, ReplicationState, ViewDelays,
+    active_input_view,
 };
 
 const MANIFEST: &str = r#"
 [extension]
 id = "module-test"
 version = "0.1.0"
-core = "^0.2"
+core = "^0.3"
 id_prefix = "Test"
 
 [modules]
@@ -31,6 +33,16 @@ roots = ["../crucible-testkit/tests/data"]
 
 #[derive(Default)]
 struct Observed(Vec<(EntityUid, Tick, u16, u32, bool)>);
+
+#[derive(Default)]
+struct ObservedCommands(Vec<InputCommandReceived>);
+
+/// The active input view each dispatched command saw.
+#[derive(Default)]
+struct ObservedViews(Vec<Option<InputView>>);
+
+#[derive(Default)]
+struct ObservedEventOrigins(Vec<(u32, Option<(ConnectionId, InputControl)>)>);
 
 #[derive(Default)]
 struct DeleteOnTick(Option<EntityUid>);
@@ -51,8 +63,389 @@ impl System for Observer {
                 event.sequence,
                 event.late,
             ));
+            world
+                .resource_mut::<ObservedCommands>()
+                .unwrap()
+                .0
+                .push(event.clone());
+            let view = active_input_view(world);
+            world.resource_mut::<ObservedViews>().unwrap().0.push(view);
+        });
+        init.subscribe::<InputMover, ClientEventReceived, _>(|world, _, event| {
+            if let NeutralValue::UInt(sequence) = event.event.value {
+                world
+                    .resource_mut::<ObservedEventOrigins>()
+                    .unwrap()
+                    .0
+                    .push((sequence as u32, event.origin));
+            }
         });
     }
+}
+
+#[test]
+fn assigned_input_allows_lobby_but_rejects_reassignment_and_new_round() {
+    let launcher = Launcher::new()
+        .module(MapModule::new().with_tile_fields(tile_fields()))
+        .module(PhysicsModule)
+        .module(ReplicationModule)
+        .extension(TestExtension);
+    let mut runtime = launcher
+        .launch(LaunchConfig::for_extension("module-test"))
+        .unwrap();
+    runtime.world_mut().insert_resource(CurrentRoundPhase {
+        phase: RoundPhase::Lobby,
+        round: 4,
+    });
+    let (map, _) = create_map(runtime.world_mut());
+    let actor = spawn_at(runtime.world_mut(), map, Vec2::new(1.0, 1.0)).unwrap();
+    let other = spawn_at(runtime.world_mut(), map, Vec2::new(2.0, 1.0)).unwrap();
+    for entity in [actor, other] {
+        runtime
+            .world_mut()
+            .add_component(entity, InputMover::default())
+            .unwrap();
+    }
+    let user = NetUserId::new("assigned-user");
+    let connection = ConnectionId(1);
+    PlayerManager::begin_connect(
+        runtime.world_mut(),
+        &user,
+        "Player",
+        connection,
+        Duration::ZERO,
+    );
+    PlayerManager::finish_connect(runtime.world_mut(), &user).unwrap();
+    PlayerManager::enter_game(runtime.world_mut(), &user).unwrap();
+    PlayerManager::attach(runtime.world_mut(), &user, actor).unwrap();
+    let generation = runtime
+        .world()
+        .resource::<Players>()
+        .unwrap()
+        .session(&user)
+        .unwrap()
+        .control_generation();
+    let model = runtime
+        .world()
+        .resource::<ReplicationState>()
+        .unwrap()
+        .clone();
+    let assignment = InputAssignment {
+        entity: actor,
+        generation,
+        round: Some(4),
+    };
+    let queue = |tick, sequence, assignment| {
+        let mut replication = model.lock();
+        replication.set_input_connection(&user, connection);
+        assert_eq!(
+            replication.receive_assigned_input(
+                &user,
+                PlayerInput {
+                    client_tick: Tick(tick),
+                    sub_tick: 0,
+                    sequence,
+                    payload: InputPayload::Command(InputCommand {
+                        function: Arc::from("Use"),
+                        state: ButtonState::Down,
+                        coordinates: None,
+                        target: None,
+                    }),
+                },
+                assignment
+            ),
+            InputReceipt::Queued
+        );
+    };
+    queue(1, 1, assignment);
+    runtime.tick();
+    assert!(
+        runtime
+            .world()
+            .resource::<Observed>()
+            .unwrap()
+            .0
+            .iter()
+            .any(|entry| entry.3 == 1)
+    );
+
+    queue(2, 2, assignment);
+    PlayerManager::attach(runtime.world_mut(), &user, other).unwrap();
+    runtime.tick();
+    assert!(
+        !runtime
+            .world()
+            .resource::<Observed>()
+            .unwrap()
+            .0
+            .iter()
+            .any(|entry| entry.3 == 2)
+    );
+    assert_eq!(model.lock().inputs().last_processed(&user), 2);
+
+    PlayerManager::attach(runtime.world_mut(), &user, actor).unwrap();
+    let generation = runtime
+        .world()
+        .resource::<Players>()
+        .unwrap()
+        .session(&user)
+        .unwrap()
+        .control_generation();
+    queue(
+        3,
+        3,
+        InputAssignment {
+            generation,
+            ..assignment
+        },
+    );
+    runtime.world_mut().insert_resource(CurrentRoundPhase {
+        phase: RoundPhase::Lobby,
+        round: 5,
+    });
+    runtime.tick();
+    assert!(
+        !runtime
+            .world()
+            .resource::<Observed>()
+            .unwrap()
+            .0
+            .iter()
+            .any(|entry| entry.3 == 3)
+    );
+    assert_eq!(model.lock().inputs().last_processed(&user), 3);
+
+    let fresh = InputAssignment {
+        generation,
+        round: Some(5),
+        ..assignment
+    };
+    for (tick, phase) in [(4, RoundPhase::PreRound), (5, RoundPhase::PostRound)] {
+        runtime
+            .world_mut()
+            .insert_resource(CurrentRoundPhase { phase, round: 5 });
+        queue(tick, tick, fresh);
+        runtime.tick();
+        assert!(
+            runtime
+                .world()
+                .resource::<Observed>()
+                .unwrap()
+                .0
+                .iter()
+                .any(|entry| entry.3 == tick)
+        );
+    }
+    queue(6, 6, fresh);
+    PlayerManager::begin_connect(
+        runtime.world_mut(),
+        &user,
+        "Player",
+        ConnectionId(2),
+        Duration::ZERO,
+    );
+    PlayerManager::finish_connect(runtime.world_mut(), &user).unwrap();
+    runtime.tick();
+    assert!(
+        !runtime
+            .world()
+            .resource::<Observed>()
+            .unwrap()
+            .0
+            .iter()
+            .any(|entry| entry.3 == 6)
+    );
+    assert!(
+        runtime
+            .world()
+            .resource::<ObservedCommands>()
+            .unwrap()
+            .0
+            .iter()
+            .all(|command| command.origin.is_none())
+    );
+}
+
+#[test]
+fn assigned_commands_publish_only_their_current_captured_origin() {
+    verify_assigned_origin(false);
+}
+
+#[test]
+fn assigned_events_publish_only_their_current_captured_origin() {
+    verify_assigned_origin(true);
+}
+
+fn verify_assigned_origin(client_event: bool) {
+    let launcher = Launcher::new()
+        .module(MapModule::new().with_tile_fields(tile_fields()))
+        .module(PhysicsModule)
+        .module(ReplicationModule)
+        .extension(TestExtension);
+    let mut runtime = launcher
+        .launch(LaunchConfig::for_extension("module-test"))
+        .unwrap();
+    runtime.world_mut().insert_resource(CurrentRoundPhase {
+        phase: RoundPhase::InRound,
+        round: 4,
+    });
+    let (map, _) = create_map(runtime.world_mut());
+    let actor = spawn_at(runtime.world_mut(), map, Vec2::new(1.0, 1.0)).unwrap();
+    let other = spawn_at(runtime.world_mut(), map, Vec2::new(2.0, 1.0)).unwrap();
+    for entity in [actor, other] {
+        runtime
+            .world_mut()
+            .add_component(entity, InputMover::default())
+            .unwrap();
+    }
+    let user = NetUserId::new("assigned-origin-user");
+    let connection = ConnectionId(1);
+    PlayerManager::begin_connect(
+        runtime.world_mut(),
+        &user,
+        "Player",
+        connection,
+        Duration::ZERO,
+    );
+    PlayerManager::finish_connect(runtime.world_mut(), &user).unwrap();
+    PlayerManager::enter_game(runtime.world_mut(), &user).unwrap();
+    PlayerManager::attach(runtime.world_mut(), &user, actor).unwrap();
+    let generation = |world: &crucible_ecs::World| {
+        world
+            .resource::<Players>()
+            .unwrap()
+            .session(&user)
+            .unwrap()
+            .control_generation()
+    };
+    let assignment = InputAssignment {
+        entity: actor,
+        generation: generation(runtime.world()),
+        round: Some(4),
+    };
+    let model = runtime
+        .world()
+        .resource::<ReplicationState>()
+        .unwrap()
+        .clone();
+    let queue = |sequence, assignment| {
+        let payload = if client_event {
+            InputPayload::Event(ClientEvent {
+                name: "test-assigned-event".into(),
+                value: NeutralValue::UInt(u64::from(sequence)),
+            })
+        } else {
+            InputPayload::Command(InputCommand {
+                function: Arc::from("Use"),
+                state: ButtonState::Down,
+                coordinates: None,
+                target: None,
+            })
+        };
+        let input = PlayerInput {
+            client_tick: Tick(sequence),
+            sub_tick: 0,
+            sequence,
+            payload,
+        };
+        let mut replication = model.lock();
+        let receipt = match assignment {
+            Some(assignment) => replication.receive_assigned_input(&user, input, assignment),
+            None => replication.receive_input(&user, input),
+        };
+        assert_eq!(receipt, InputReceipt::Queued);
+    };
+
+    // A first connection binding must not upgrade input already in the queue.
+    queue(1, Some(assignment));
+    model.lock().set_input_connection(&user, connection);
+    runtime.tick();
+    queue(2, None);
+    runtime.tick();
+    queue(3, Some(assignment));
+    runtime.tick();
+
+    queue(
+        4,
+        Some(InputAssignment {
+            entity: other,
+            ..assignment
+        }),
+    );
+    runtime.tick();
+    queue(5, Some(assignment));
+    PlayerManager::attach(runtime.world_mut(), &user, other).unwrap();
+    PlayerManager::attach(runtime.world_mut(), &user, actor).unwrap();
+    runtime.tick();
+
+    let refreshed = InputAssignment {
+        generation: generation(runtime.world()),
+        ..assignment
+    };
+    assert_ne!(refreshed.generation, assignment.generation);
+    queue(6, Some(refreshed));
+    runtime.world_mut().insert_resource(CurrentRoundPhase {
+        phase: RoundPhase::InRound,
+        round: 5,
+    });
+    runtime.tick();
+    let following_round = InputAssignment {
+        round: Some(5),
+        ..refreshed
+    };
+    model.lock().set_input_connection(&user, ConnectionId(2));
+    queue(7, Some(following_round));
+    runtime.tick();
+    // The replication phase rebinds the live connection and resets its sequence.
+    assert_eq!(model.lock().inputs().last_processed(&user), 0);
+
+    model.lock().set_input_connection(&user, connection);
+    queue(8, Some(following_round));
+    runtime.tick();
+
+    let world = runtime.world();
+    let origins = if client_event {
+        world.resource::<ObservedEventOrigins>().unwrap().0.clone()
+    } else {
+        world
+            .resource::<ObservedCommands>()
+            .unwrap()
+            .0
+            .iter()
+            .map(|input| (input.sequence, input.origin))
+            .collect()
+    };
+    assert_eq!(
+        origins,
+        [
+            (1, None),
+            (2, None),
+            (
+                3,
+                Some((
+                    connection,
+                    InputControl {
+                        entity: actor,
+                        generation: assignment.generation,
+                        round: 4,
+                        track_held: false,
+                    }
+                )),
+            ),
+            (
+                8,
+                Some((
+                    connection,
+                    InputControl {
+                        entity: actor,
+                        generation: following_round.generation,
+                        round: 5,
+                        track_held: false,
+                    }
+                )),
+            ),
+        ],
+    );
 }
 
 struct TestExtension;
@@ -64,6 +457,9 @@ impl Extension for TestExtension {
 
     fn register(&self, ctx: &mut RegisterContext<'_>) {
         ctx.resource(Observed::default())
+            .resource(ObservedCommands::default())
+            .resource(ObservedEventOrigins::default())
+            .resource(ObservedViews::default())
             .resource(DeleteOnTick::default())
             .resource(SeenBeforeDeletion::default())
             .system(Observer)
@@ -405,4 +801,76 @@ fn bound_input_releases_old_buttons_and_rejects_commands_after_same_connection_r
         .unwrap();
     assert_eq!(session.entity(), Some(actor));
     assert_eq!(held(&runtime), MoveButtons::NONE);
+}
+
+/// A player whose adapter reported a render delay acts with that view while its input is
+/// dispatched; a player without one acts on the current tick; nothing stays active afterwards.
+#[test]
+fn dispatched_input_carries_the_view_of_its_player() {
+    let launcher = Launcher::new()
+        .module(MapModule::new().with_tile_fields(tile_fields()))
+        .module(PhysicsModule)
+        .module(ReplicationModule)
+        .extension(TestExtension);
+    let mut runtime = launcher
+        .launch(LaunchConfig::for_extension("module-test"))
+        .unwrap();
+    let (map, _) = create_map(runtime.world_mut());
+    let mut users = Vec::new();
+    for (index, name) in ["viewer", "agent"].into_iter().enumerate() {
+        let body = spawn_at(runtime.world_mut(), map, Vec2::new(index as f32, 1.0)).unwrap();
+        runtime
+            .world_mut()
+            .add_component(body, InputMover::default())
+            .unwrap();
+        let user = NetUserId::new(name);
+        let world = runtime.world_mut();
+        PlayerManager::begin_connect(
+            world,
+            &user,
+            name,
+            ConnectionId(index as u64 + 1),
+            Duration::ZERO,
+        );
+        PlayerManager::finish_connect(world, &user).unwrap();
+        PlayerManager::enter_game(world, &user).unwrap();
+        PlayerManager::attach(world, &user, body).unwrap();
+        users.push((user, body));
+    }
+    ViewDelays::set(runtime.world_mut(), &users[0].0, 67);
+    for (user, _) in &users {
+        let input = PlayerInput {
+            client_tick: Tick(1),
+            sub_tick: 0,
+            sequence: 1,
+            payload: InputPayload::Command(InputCommand {
+                function: Arc::from("MoveUp"),
+                state: ButtonState::Down,
+                coordinates: None,
+                target: None,
+            }),
+        };
+        assert_eq!(
+            runtime
+                .world()
+                .resource::<ReplicationState>()
+                .unwrap()
+                .lock()
+                .receive_input(user, input),
+            InputReceipt::Queued
+        );
+    }
+    runtime.tick();
+    let views = &runtime.world().resource::<ObservedViews>().unwrap().0;
+    assert_eq!(views.len(), 2);
+    assert!(
+        views.contains(&Some(InputView {
+            actor: users[0].1,
+            client_tick: Tick(1),
+            delay_ms: 67,
+        })),
+        "{views:?}"
+    );
+    assert!(views.contains(&None), "{views:?}");
+    assert_eq!(active_input_view(runtime.world()), None);
 }

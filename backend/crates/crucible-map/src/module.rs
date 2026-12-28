@@ -22,9 +22,10 @@ use crucible_ext::{
 };
 use crucible_proto::{FieldDef, FieldType, Node, PrototypeSet};
 
+use crate::MapId;
 use crate::events::OverVoid;
 use crate::loader::{
-    ComponentSpawner, FileEntities, LoadedMap, MapDiagnostic, MapLoadError, MapLoader,
+    ComponentSpawner, FileEntities, LoadedGrid, LoadedMap, MapLoadError, MapLoader, ParsedMap,
 };
 use crate::tile::{TileDefinitions, register_tile_kind};
 use crate::transform::Transform;
@@ -137,16 +138,55 @@ impl ComponentSpawner for ComponentFactories {
 /// supplies the prototype set, component factories, and ignored component registry.
 /// The map module's [`TileDefinitions`] translates tile IDs.
 pub fn load_map(world: &mut World, path: &Path) -> Result<LoadedMap, MapLoadError> {
+    load_map_with_source(world, path).map(|(map, _)| map)
+}
+
+/// Returns the loaded map and the exact UTF-8 source used to load it, read once.
+pub fn load_map_with_source(
+    world: &mut World,
+    path: &Path,
+) -> Result<(LoadedMap, String), MapLoadError> {
     let file = path.to_string_lossy().replace('\\', "/");
-    let fail = |message: &str| MapLoadError {
-        file: file.clone(),
-        diagnostics: vec![MapDiagnostic {
-            line: None,
-            entity: None,
-            prototype: None,
-            message: message.to_owned(),
-        }],
-    };
+    with_map_loader(world, &file, |loader, world, components| {
+        loader.load_file_with_source(world, components, path)
+    })
+}
+
+/// Loads a prepared map using exactly the bytes from its source-bound parse.
+pub fn load_parsed_map_with_source(
+    world: &mut World,
+    parsed: &ParsedMap,
+) -> Result<crate::SourceLoadedMap, MapLoadError> {
+    with_map_loader(world, parsed.file_name(), |loader, world, components| {
+        loader.load_parsed_with_source(world, components, parsed)
+    })
+}
+
+/// Embeds a parsed, authored grid into a live assembled-server map.
+pub fn load_grid_into(
+    world: &mut World,
+    parsed: &ParsedMap,
+    destination: MapId,
+) -> Result<LoadedGrid, MapLoadError> {
+    with_map_loader(world, parsed.file_name(), |loader, world, components| {
+        loader.load_grid_into(world, components, parsed, destination)
+    })
+}
+
+/// Discards an embedded grid and all entities owned by its load operation.
+pub fn remove_loaded_grid(world: &mut World, owned: LoadedGrid) {
+    world.delete(owned.grid);
+    for (_, entity) in owned.entities.iter() {
+        world.delete(entity);
+    }
+}
+
+fn with_map_loader<T>(
+    world: &mut World,
+    file: &str,
+    load: impl FnOnce(MapLoader<'_>, &mut World, &mut ComponentFactories) -> Result<T, MapLoadError>,
+) -> Result<T, MapLoadError> {
+    let fail = |message: &str| MapLoadError::message(file, message);
     let Prototypes {
         set,
         factories,
@@ -160,8 +200,8 @@ pub fn load_map(world: &mut World, path: &Path) -> Result<LoadedMap, MapLoadErro
         .cloned()
         .ok_or_else(|| fail("world has no tile definitions; enable the map module"))?;
     let mut components = (*factories).clone();
-    MapLoader::new(&tiles)
+    let loader = MapLoader::new(&tiles)
         .with_prototypes(&set)
-        .with_registry(&registry)
-        .load_file(world, &mut components, path)
+        .with_registry(&registry);
+    load(loader, world, &mut components)
 }

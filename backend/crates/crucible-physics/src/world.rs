@@ -337,13 +337,13 @@ impl PhysicsWorld {
         self.events.drain(..)
     }
 
-    /// Number of contacts, whether touching or not.
+    /// Number of contacts, including non-hard pairs and pairs that are not touching.
     #[inline]
     pub fn contact_count(&self) -> usize {
         self.contacts.len()
     }
 
-    /// Contacts in solver order, including fixture pairs whose AABBs overlap without touching.
+    /// Contacts in deterministic order, including sensor pairs and fixture pairs whose AABBs overlap without touching.
     pub fn contacts(&self) -> impl Iterator<Item = ContactView> + '_ {
         self.contacts.iter().map(|c| ContactView {
             body_a: self.id_of(c.body_a),
@@ -502,22 +502,23 @@ impl PhysicsWorld {
     }
 
     /// Finds new contacts by querying overlapping tree leaves for each fixture of
-    /// an awake, moving body. Sorts pairs by body and fixture IDs so contact order
+    /// an awake, moving body or any non-hard fixture. Sorts pairs by body and fixture IDs so contact order
     /// does not depend on tree shape.
     fn find_new_contacts(&mut self) {
         self.pairs.clear();
         for a in 0..self.bodies.len() {
             let ba = &self.bodies[a];
-            if !ba.alive
-                || !ba.awake
-                || !ba.can_collide
-                || ba.body_type == BodyType::Static
-                || ba.proxies.is_empty()
-            {
+            if !ba.alive || !ba.can_collide || ba.proxies.is_empty() {
                 continue;
             }
             let xf = ba.transform();
             for (fa, fixture) in ba.fixtures.iter().enumerate() {
+                // Query stationary sensors too: their transform or a sleeping target's
+                // transform can change without waking either body. Keep the existing
+                // broad-phase selection for hard-only contacts.
+                if fixture.hard && (!ba.awake || ba.body_type == BodyType::Static) {
+                    continue;
+                }
                 let aabb = fixture.shape.aabb(xf);
                 let pairs = &mut self.pairs;
                 self.tree.query(&aabb, |_, d| {
@@ -555,7 +556,7 @@ impl PhysicsWorld {
             );
             let active_a = ba.awake && ba.body_type != BodyType::Static;
             let active_b = bb.awake && bb.body_type != BodyType::Static;
-            if !active_a && !active_b {
+            if !c.sensor && !active_a && !active_b {
                 i += 1;
                 continue;
             }
@@ -567,8 +568,10 @@ impl PhysicsWorld {
             let changed = contact::update_contact(&mut self.contacts[i], &self.bodies);
             if changed {
                 let touching = self.contacts[i].touching;
-                self.bodies[c.body_a as usize].set_awake(true, true);
-                self.bodies[c.body_b as usize].set_awake(true, true);
+                if !c.sensor {
+                    self.bodies[c.body_a as usize].set_awake(true, true);
+                    self.bodies[c.body_b as usize].set_awake(true, true);
+                }
                 let kind = if touching {
                     ContactEventKind::Started
                 } else {
@@ -587,6 +590,7 @@ impl PhysicsWorld {
             fixture_a: c.fixture_a,
             body_b: self.id_of(c.body_b),
             fixture_b: c.fixture_b,
+            sensor: c.sensor,
         };
         self.events.push(e);
     }
@@ -639,8 +643,22 @@ impl PhysicsWorld {
             lin_tol_sqr: c.linear_sleep_tolerance_sqr,
             ang_tol_sqr: c.angular_sleep_tolerance_sqr,
         };
+        // Sensors still produce contact transitions but must not enter the impulse solver.
+        // Restore touching afterward so the next substep can report a genuine end event.
+        for contact in &mut self.contacts {
+            contact.solver_suppressed = contact.touching && contact.sensor;
+            if contact.solver_suppressed {
+                contact.touching = false;
+            }
+        }
         self.islands
             .solve(&mut self.bodies, &mut self.contacts, &params);
+        for contact in &mut self.contacts {
+            if contact.solver_suppressed {
+                contact.touching = true;
+                contact.solver_suppressed = false;
+            }
+        }
         self.inv_dt0 = inv_dt;
     }
 

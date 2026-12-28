@@ -45,7 +45,7 @@ Each [GitHub release](https://github.com/marin-ai-tech/crucible-core/releases) h
 Download the archives you need and `SHA256SUMS` into one directory, then check them before you extract anything.
 
 ```sh
-version=0.2.1
+version=0.3.0
 base="https://github.com/marin-ai-tech/crucible-core/releases/download/v$version"
 curl -fLO "$base/crucible-core-$version.tar.gz"
 curl -fLO "$base/crucible-admin-$version-linux-x86_64.tar.gz"

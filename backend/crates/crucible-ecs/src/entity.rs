@@ -88,6 +88,7 @@ pub struct EntityMeta {
     pub(crate) queued_for_deletion: bool,
     pub(crate) last_modified: Tick,
     pub(crate) prototype: Option<Arc<str>>,
+    pub(crate) prototype_revision: u32,
     /// Entity component storage indices in insertion order.
     pub(crate) components: Vec<usize>,
 }
@@ -116,6 +117,11 @@ impl EntityMeta {
     /// Prototype identifier used to create the entity, when specified.
     pub fn prototype(&self) -> Option<&str> {
         self.prototype.as_deref()
+    }
+
+    /// Revision of successful prototype assignments for this entity generation.
+    pub fn prototype_revision(&self) -> u32 {
+        self.prototype_revision
     }
 }
 
@@ -147,6 +153,7 @@ impl Entities {
             queued_for_deletion: false,
             last_modified: tick,
             prototype: None,
+            prototype_revision: 0,
             components: Vec::new(),
         };
         let uid = match self.free.pop() {

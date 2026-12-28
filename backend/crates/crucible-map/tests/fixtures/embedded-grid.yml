@@ -1,0 +1,41 @@
+# Authored single-grid fixture with a nested entity and a forward component reference.
+meta:
+  format: 7
+  category: Grid
+maps: []
+grids: [10]
+orphans: []
+nullspace: []
+tilemap:
+  0: TestEmpty
+  1: TestFloor
+entities:
+- proto: ""
+  entities:
+  - uid: 10
+    components:
+    - type: Transform
+      pos: 8,3
+    - type: MapGrid
+      chunkSize: 1
+      chunks:
+        0,0:
+          ind: 0,0
+          tiles: AQAAAAAAAA==
+          version: 7
+- proto: TestHuman
+  entities:
+  - uid: 20
+    components:
+    - type: Transform
+      parent: 10
+      pos: 0.5,0.5
+    - type: FixtureLink
+      target: 30
+- proto: TestCrate
+  entities:
+  - uid: 30
+    components:
+    - type: Transform
+      parent: 20
+      pos: 0.25,0

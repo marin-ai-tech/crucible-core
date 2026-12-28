@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use crucible_ecs::{EntityUid, Tick, World};
-use crucible_players::{NetUserId, PlayerManager, Players, SessionStatus};
+use crucible_players::{ConnectionId, NetUserId, PlayerManager, Players, SessionStatus};
 
 use crate::campaign::{CampaignPersistence, CampaignPersistenceError, DurableCampaign};
 use crate::phase::{CurrentRoundPhase, RoundPhase, RoundPhaseMachine, TransitionError};
@@ -50,10 +50,16 @@ pub struct RoundPreparation {
 pub struct ObjectiveOutcome {
     /// Player who owns the objective, or `None` for a shared objective.
     pub player: Option<NetUserId>,
-    /// Objective description or localization key.
+    /// Objective key or localization key. Logs and journals identify the objective by it.
     pub objective: String,
     /// Whether the objective was achieved.
     pub completed: bool,
+    /// Human-readable name of the owner's private role, revealed only with the round results.
+    /// `None` when the objective does not belong to a private role.
+    pub private_role_name: Option<String>,
+    /// Human-readable description of the objective for the round results, such as
+    /// "reach the exit". `None` when the objective has no description.
+    pub description: Option<String>,
 }
 
 /// Participant in a round.
@@ -192,6 +198,58 @@ pub trait MapSelector: Send {
         world: &mut World,
         preparation: &RoundPreparation,
     ) -> Result<Vec<EntityUid>, String>;
+
+    /// Selectors may defer admission to the following simulation tick after loading maps.
+    /// The default preserves synchronous preparation and error handling.
+    /// An error from an override cancels preparation and returns players to the lobby.
+    fn prepare_maps(
+        &mut self,
+        world: &mut World,
+        preparation: &RoundPreparation,
+    ) -> Result<PreparedRoundMaps, String> {
+        let roots = match self.load_maps(world, preparation) {
+            Ok(roots) => roots,
+            Err(error) => {
+                let round = preparation.round;
+                tracing::error!(target: "crucible_loop::round", round, %error, "could not load round maps");
+                Vec::new()
+            }
+        };
+        Ok(PreparedRoundMaps::ready(roots))
+    }
+}
+
+type CommitMaps = Box<dyn FnOnce(&mut World) -> Result<(), String> + Send>;
+
+/// Prepared map roots, with an optional one-shot commit before player admission.
+pub struct PreparedRoundMaps {
+    roots: Vec<EntityUid>,
+    commit: Option<CommitMaps>,
+}
+
+impl PreparedRoundMaps {
+    /// Continue normal round setup in the same tick.
+    pub fn ready(roots: Vec<EntityUid>) -> Self {
+        Self {
+            roots,
+            commit: None,
+        }
+    }
+
+    /// Wait one simulation tick before validating and committing an opt-in map.
+    /// The commit owns all map-specific source and placement checks. On error the
+    /// round follows normal preparation cleanup without selecting roles or spawning.
+    /// Resources created for the staged round should use RoundRestartCleanup, just
+    /// like resources from synchronous round preparation.
+    pub fn stage(
+        roots: Vec<EntityUid>,
+        commit: impl FnOnce(&mut World) -> Result<(), String> + Send + 'static,
+    ) -> Self {
+        Self {
+            roots,
+            commit: Some(Box::new(commit)),
+        }
+    }
 }
 
 /// Player spawn policy, which creates a character for a participant.
@@ -288,6 +346,16 @@ pub trait GameRule: Send {
     fn objectives(&self, world: &World, participants: &[Participant]) -> Vec<ObjectiveOutcome> {
         let _ = (world, participants);
         Vec::new()
+    }
+
+    /// Objective outcomes with the authoritative source of the round finish.
+    fn objectives_for_end(
+        &self,
+        world: &World,
+        participants: &[Participant],
+        _source: RoundEndSource,
+    ) -> Vec<ObjectiveOutcome> {
+        self.objectives(world, participants)
     }
 }
 
@@ -445,6 +513,14 @@ struct ActiveRound {
     started_at: Tick,
 }
 
+struct StagedMapAdmission {
+    preparation: RoundPreparation,
+    roots: Vec<EntityUid>,
+    commit: CommitMaps,
+    sessions: Vec<(ConnectionId, u64)>,
+    tick: Tick,
+}
+
 #[derive(Default)]
 struct LobbyReady {
     ready: bool,
@@ -473,6 +549,7 @@ pub struct RoundFlow {
     durable_campaign: Option<DurableCampaign>,
     state_since: Tick,
     active: Option<ActiveRound>,
+    staged_maps: Option<StagedMapAdmission>,
     last_summary: Option<RoundSummary>,
     start_requested: bool,
     end_requested: Option<String>,
@@ -511,6 +588,7 @@ impl RoundFlow {
             durable_campaign: None,
             state_since: Tick::ZERO,
             active: None,
+            staged_maps: None,
             last_summary: None,
             start_requested: false,
             end_requested: None,
@@ -556,7 +634,7 @@ impl RoundFlow {
     }
 
     /// Direct transition request, such as from an administrator. Only the next phase in the cycle
-    /// is permitted. The transition executes fully, including preparation, summary, or cleanup.
+    /// is permitted. Map selection can defer completion of round preparation by one tick.
     pub fn request_transition(
         &mut self,
         world: &mut World,
@@ -569,6 +647,7 @@ impl RoundFlow {
         }
         match from {
             RoundPhase::Lobby => self.start_round(world),
+            RoundPhase::PreRound if self.staged_maps.is_some() => Err(TransitionError { from, to }),
             RoundPhase::PreRound => self.machine.transition(world, to),
             RoundPhase::InRound => {
                 self.end_round(
@@ -817,8 +896,7 @@ impl RoundFlow {
                     let _ = self.start_round(world);
                 }
             }
-            // Preparation runs entirely inside the transition.
-            RoundPhase::PreRound => {}
+            RoundPhase::PreRound => self.admit_staged_maps(world, time.tick()),
             RoundPhase::InRound => {
                 if let Some(director) = self.event_director.as_mut() {
                     director.update(world, frame_time);
@@ -934,17 +1012,127 @@ impl RoundFlow {
         }
 
         // 1. Maps.
-        let maps = match self.map_selector.load_maps(world, &preparation) {
-            Ok(maps) => maps,
-            Err(error) => {
-                tracing::error!(target: "crucible_loop::round", round, %error, "could not load round maps");
-                Vec::new()
-            }
-        };
+        let PreparedRoundMaps { roots, commit } =
+            match self.map_selector.prepare_maps(world, &preparation) {
+                Ok(maps) => maps,
+                Err(error) => {
+                    self.cancel_staged_maps(world, &error);
+                    return Ok(());
+                }
+            };
 
         if self.abort_failed_preparation(world, round) {
             return Ok(());
         }
+
+        if let Some(commit) = commit {
+            let Some(sessions) = lobby_sessions(world, &preparation.players) else {
+                self.cancel_staged_maps(world, "ready participants must be connected in the lobby");
+                return Ok(());
+            };
+            let Some(tick) = current_time(world).tick().0.checked_add(1).map(Tick) else {
+                self.cancel_staged_maps(world, "the next preparation tick cannot be represented");
+                return Ok(());
+            };
+            self.staged_maps = Some(StagedMapAdmission {
+                preparation,
+                roots,
+                commit,
+                sessions,
+                tick,
+            });
+            return Ok(());
+        }
+        self.finish_prepared_round(world, preparation, roots)
+    }
+
+    fn prepared_scope_is_current(
+        &self,
+        world: &World,
+        preparation: &RoundPreparation,
+        roots: &[EntityUid],
+        sessions: &[(ConnectionId, u64)],
+    ) -> bool {
+        self.machine.round() == preparation.round
+            && world.resource::<CurrentRoundPhase>()
+                == Some(&CurrentRoundPhase {
+                    phase: RoundPhase::PreRound,
+                    round: preparation.round,
+                })
+            && self.ready_players() == preparation.players
+            && lobby_sessions(world, &preparation.players).as_deref() == Some(sessions)
+            && roots
+                .iter()
+                .all(|&root| !world.terminating_or_deleted(root))
+    }
+
+    fn admit_staged_maps(&mut self, world: &mut World, now: Tick) {
+        let Some(staged) = &self.staged_maps else {
+            return;
+        };
+        if now < staged.tick {
+            return;
+        }
+        self.start_requested = false;
+        if let Some(reason) = self.end_requested.take() {
+            self.cancel_staged_maps(world, &reason);
+            return;
+        }
+        if self.abort_failed_preparation(world, self.machine.round()) {
+            return;
+        }
+        let staged = self.staged_maps.take().expect("staged maps checked above");
+        if now != staged.tick
+            || !self.prepared_scope_is_current(
+                world,
+                &staged.preparation,
+                &staged.roots,
+                &staged.sessions,
+            )
+        {
+            self.cancel_staged_maps(
+                world,
+                "staged map, ready sessions or preparation tick changed",
+            );
+            return;
+        }
+        let StagedMapAdmission {
+            preparation,
+            roots,
+            commit,
+            sessions,
+            ..
+        } = staged;
+        if let Err(reason) = commit(world) {
+            self.cancel_staged_maps(world, &reason);
+            return;
+        }
+        if self.abort_failed_preparation(world, preparation.round) {
+            return;
+        }
+        if !self.prepared_scope_is_current(world, &preparation, &roots, &sessions) {
+            self.cancel_staged_maps(world, "map or ready sessions changed during staged commit");
+            return;
+        }
+        let _ = self.finish_prepared_round(world, preparation, roots);
+    }
+
+    fn cancel_staged_maps(&mut self, world: &mut World, reason: &str) {
+        let round = self.machine.round();
+        tracing::error!(target: "crucible_loop::round", round, reason, "staged map preparation was cancelled");
+        world.remove_resource::<RoundPreparationFailure>();
+        self.start_requested = false;
+        self.end_requested = None;
+        self.return_to_lobby(world);
+    }
+
+    fn finish_prepared_round(
+        &mut self,
+        world: &mut World,
+        preparation: RoundPreparation,
+        maps: Vec<EntityUid>,
+    ) -> Result<(), TransitionError> {
+        let round = preparation.round;
 
         // 2. Rule.
         let mut eligible = Vec::new();
@@ -1051,9 +1239,13 @@ impl RoundFlow {
                     round,
                     rule: active.rule_id.clone(),
                     rule_fallback: active.rule_fallback.clone(),
+                    objectives: rule.objectives_for_end(
+                        world,
+                        &active.participants,
+                        end_reason.source,
+                    ),
                     end_reason,
                     duration_ticks: now.0.saturating_sub(active.started_at.0),
-                    objectives: rule.objectives(world, &active.participants),
                     participants: active.participants.clone(),
                 }
             }
@@ -1119,6 +1311,7 @@ impl RoundFlow {
 
     /// Returns from Results to Lobby and clears the round world.
     fn return_to_lobby(&mut self, world: &mut World) {
+        self.staged_maps = None;
         let round = self.machine.round();
         world.raise_broadcast(&mut RoundRestartCleanup { round });
         clear_world(world);
@@ -1154,6 +1347,18 @@ impl RoundFlow {
             let _ = self.enter(world, RoundPhase::Lobby);
         }
     }
+}
+
+fn lobby_sessions(world: &World, ready: &[NetUserId]) -> Option<Vec<(ConnectionId, u64)>> {
+    let players = world.resource::<Players>();
+    ready
+        .iter()
+        .map(|user| {
+            let session = players?.session(user)?;
+            (session.status() == SessionStatus::Connected && session.entity().is_none())
+                .then(|| (session.connection(), session.control_generation()))
+        })
+        .collect()
 }
 
 /// Removes every entity in the world, including those already queued for removal.

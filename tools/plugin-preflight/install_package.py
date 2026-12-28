@@ -23,6 +23,7 @@ import inspect_package as inspector
 
 
 STATE_LIMIT = 16 * 1024
+MAX_VERSIONS = 16
 DIR_NAME = re.compile(r"[a-z][a-z0-9_-]{0,63}--(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)--[0-9a-f]{64}\Z")
 O_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
@@ -47,6 +48,20 @@ def version_identity(name, plugin_id):
         raise inspector.Rejected("package identity belongs to a different plugin")
     inspector.version(version)
     return version, digest
+
+
+def require_version_capacity(version_fd, plugin_id):
+    """Refuse a new version once the store lists as many as the inventory can show."""
+    held = 0
+    with os.scandir(version_fd) as entries:
+        for entry in entries:
+            try:
+                version_identity(entry.name, plugin_id)
+            except inspector.Rejected:
+                continue
+            held += 1
+    if held >= MAX_VERSIONS:
+        raise inspector.Rejected("plugin version limit reached; remove an old version first")
 
 
 def open_directory_no_symlinks(path):
@@ -382,6 +397,7 @@ def run(args, *, report=print):
                     name = f"{doc['id']}--{doc['version']}--{digest}"
                     target = versions / name
                     if not target.exists() and not target.is_symlink():
+                        require_version_capacity(version_fd, args.id)
                         sync_tree(candidate)
                         try:
                             os.rename(candidate, target)

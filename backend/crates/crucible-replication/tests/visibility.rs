@@ -7,7 +7,9 @@ use std::collections::HashSet;
 
 use common::{Bench, Hidden, Secret, Stats, component_names};
 use crucible_ecs::Tick;
-use crucible_map::{Vec2, set_world_position};
+use crucible_map::{
+    Map, Vec2, create_grid, set_local_rotation, set_parent, set_world_position, spawn_at,
+};
 use crucible_replication::{AlwaysVisible, HidesContents, PlayerStateFrame, ReplicationConfig};
 
 fn mentions(frame: &PlayerStateFrame, component: &str) -> bool {
@@ -17,6 +19,95 @@ fn mentions(frame: &PlayerStateFrame, component: &str) -> bool {
                 .as_ref()
                 .is_some_and(|set| set.iter().any(|n| n.as_ref() == component))
     })
+}
+
+#[test]
+fn moving_rotating_grid_and_reparented_child_cross_two_viewers() {
+    let mut b = Bench::new();
+    let near_body = b.spawn(0.0, 0.0);
+    let far_body = b.spawn(64.0, 0.0);
+    let map_id = b.world.get::<Map>(b.map).unwrap().map_id();
+    let moving = create_grid(&mut b.world, map_id, Vec2::ZERO).unwrap();
+    let stationary = create_grid(&mut b.world, map_id, Vec2::new(64.0, 0.0)).unwrap();
+    let stays = spawn_at(&mut b.world, moving, Vec2::new(1.0, 0.0)).unwrap();
+    let moved = spawn_at(&mut b.world, moving, Vec2::new(2.0, 0.0)).unwrap();
+    let (stays_net, moved_net, stationary_net) = (b.net(stays), b.net(moved), b.net(stationary));
+    let near = b.player("near", Some(near_body));
+    let far = b.player("far", Some(far_body));
+
+    let frames = b.finish_tick();
+    for net in [stays_net, moved_net] {
+        assert!(frames[&near].frame.entity(net).unwrap().full);
+        assert!(frames[&far].frame.entity(net).is_none());
+    }
+    b.ack(&near);
+    b.ack(&far);
+
+    // Move more than two map chunks and rotate the populated grid.
+    b.next_tick();
+    set_world_position(&mut b.world, moving, Vec2::new(40.0, 0.0)).unwrap();
+    set_local_rotation(&mut b.world, moving, std::f64::consts::FRAC_PI_2).unwrap();
+    let frames = b.finish_tick();
+    for net in [stays_net, moved_net] {
+        assert!(frames[&near].frame.left_view.contains(&net));
+        assert!(frames[&far].frame.entity(net).unwrap().full);
+    }
+    b.ack(&near);
+    b.ack(&far);
+
+    b.next_tick();
+    set_parent(&mut b.world, moved, stationary).unwrap();
+    let frames = b.finish_tick();
+    let transform = frames[&far]
+        .frame
+        .entity(moved_net)
+        .unwrap()
+        .component("Transform")
+        .unwrap();
+    assert_eq!(
+        transform.value.field("parent"),
+        Some(&crucible_replication::NeutralValue::Entity(stationary_net))
+    );
+    assert!(!frames[&far].frame.left_view.contains(&moved_net));
+    b.ack(&near);
+    b.ack(&far);
+
+    // The detached child remains near the far watcher when the old grid returns.
+    b.next_tick();
+    set_world_position(&mut b.world, moving, Vec2::ZERO).unwrap();
+    set_local_rotation(&mut b.world, moving, 0.0).unwrap();
+    let frames = b.finish_tick();
+    assert!(frames[&near].frame.entity(stays_net).unwrap().full);
+    assert!(frames[&near].frame.entity(moved_net).is_none());
+    assert!(frames[&far].frame.left_view.contains(&stays_net));
+    assert!(!frames[&far].frame.left_view.contains(&moved_net));
+    assert!(b.replication.is_visible(&far, moved));
+    assert!(!b.replication.is_visible(&near, moved));
+}
+
+#[test]
+fn shared_ancestors_follow_reparented_children() {
+    let mut b = Bench::new();
+    let body = b.spawn(0.0, 0.0);
+    let container = b.spawn(2.0, 0.0);
+    let sibling = b.spawn_in(container);
+    let moved = b.spawn_in(container);
+    let destination = b.spawn(3.0, 0.0);
+    let user = b.player("a", Some(body));
+    let (sibling_net, moved_net) = (b.net(sibling), b.net(moved));
+
+    let first = b.finish_tick();
+    assert!(first[&user].frame.entity(sibling_net).is_some());
+    assert!(first[&user].frame.entity(moved_net).is_some());
+    b.ack(&user);
+
+    b.next_tick();
+    set_parent(&mut b.world, moved, destination).unwrap();
+    set_world_position(&mut b.world, container, Vec2::new(40.0, 0.0)).unwrap();
+    let next = b.finish_tick();
+    assert!(next[&user].frame.left_view.contains(&sibling_net));
+    assert!(!next[&user].frame.left_view.contains(&moved_net));
+    assert!(b.replication.is_visible(&user, moved));
 }
 
 /// Scenario: hidden server state.
@@ -176,6 +267,26 @@ fn closed_container() {
     b.world.remove_component::<HidesContents>(chest);
     let ups = b.finish_tick();
     assert!(ups[&a].frame.entity(item_net).unwrap().full);
+}
+
+#[test]
+fn controlled_entity_does_not_expose_siblings_in_closed_container() {
+    let mut b = Bench::new();
+    let container = b.spawn(2.0, 0.0);
+    b.world.add_component(container, HidesContents).unwrap();
+    let body = b.spawn_in(container);
+    let sibling = b.spawn_in(container);
+    let user = b.player("a", Some(body));
+
+    b.finish_tick();
+    assert!(b.replication.is_visible(&user, body));
+    assert!(!b.replication.is_visible(&user, sibling));
+    b.ack(&user);
+
+    b.next_tick();
+    b.world.remove_component::<HidesContents>(container);
+    b.finish_tick();
+    assert!(b.replication.is_visible(&user, sibling));
 }
 
 /// A player can see their own closed bag's contents. Other players cannot.

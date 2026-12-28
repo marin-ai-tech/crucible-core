@@ -4,7 +4,7 @@
 //! [extension]
 //! id        = "example"          # ID: lowercase ASCII letters, digits, `-`, `_`
 //! version   = "0.1.0"            # extension version (SemVer)
-//! core      = "^0.2"             # compatible core version range (SemVer)
+//! core      = "^0.3"             # compatible core version range (SemVer)
 //! id_prefix = "Test"             # optional prototype ID prefix
 //!
 //! [modules]

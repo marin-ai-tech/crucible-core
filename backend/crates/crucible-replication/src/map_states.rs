@@ -7,7 +7,7 @@
 use crucible_ecs::{ComponentRegistry, NetworkedComponent};
 use crucible_map::{Map, MapGrid, Transform};
 
-use crate::components::{ReplicatedComponents, ReplicationError, StateContext};
+use crate::components::{ReplicatedComponents, ReplicationError, StateContext, StateSerializer};
 use crate::value::{FieldSelection, NeutralValue, StructWriter};
 
 /// Registers serializers for `Transform`, `Map`, and `MapGrid`. First register the
@@ -16,11 +16,58 @@ pub fn register_map_states(
     replicated: &mut ReplicatedComponents,
     registry: &ComponentRegistry,
 ) -> Result<(), ReplicationError> {
-    replicated.register_networked::<Transform>(registry, transform_state)?;
+    register_map_states_with(replicated, registry, grid_state)
+}
+
+/// Enables capture-time lifetime metadata for projectors that retain grid chunks.
+pub fn register_map_states_with_grid_epochs(
+    replicated: &mut ReplicatedComponents,
+    registry: &ComponentRegistry,
+) -> Result<(), ReplicationError> {
+    register_map_states_with(replicated, registry, grid_state_with_epoch)
+}
+
+/// Enables grid lifetime capture on the module's existing MapGrid serializer.
+/// Install before publishing any frames to peers that will use grid epochs.
+/// Returns false if no MapGrid serializer is registered.
+pub fn enable_map_grid_epochs(replicated: &mut ReplicatedComponents) -> bool {
+    replicated.replace_serializer::<MapGrid>(grid_state_with_epoch)
+}
+
+fn register_map_states_with(
+    replicated: &mut ReplicatedComponents,
+    registry: &ComponentRegistry,
+    grid: StateSerializer<MapGrid>,
+) -> Result<(), ReplicationError> {
+    replicated.register_standard_transform(registry)?;
     // Send the complete map state to keep its ID, pause flag, and lighting state together.
     replicated.register::<Map>(registry, map_state)?;
-    replicated.register_networked::<MapGrid>(registry, grid_state)?;
+    replicated.register_networked::<MapGrid>(registry, grid)?;
     Ok(())
+}
+
+/// All inputs to a complete standard transform record, including the mapped
+/// parent, which can disappear independently of the local transform.
+#[derive(PartialEq, Eq)]
+pub(crate) struct FullTransform {
+    parent: Option<crucible_ecs::NetEntity>,
+    position: [u32; 2],
+    rotation: u64,
+    anchored: bool,
+    teleports: u32,
+}
+
+impl FullTransform {
+    pub(crate) fn read(ctx: &StateContext<'_>, t: &Transform) -> Self {
+        let p = t.local_position();
+        Self {
+            parent: t.parent().and_then(|parent| ctx.net(parent)),
+            position: [p.x.to_bits(), p.y.to_bits()],
+            rotation: t.local_rotation().to_bits(),
+            anchored: t.anchored(),
+            teleports: t.teleport_count(),
+        }
+    }
 }
 
 /// `Transform` fields: `parent` (entity), `local_position` (`Vec2`), `local_rotation`
@@ -103,4 +150,30 @@ pub fn grid_state(ctx: &StateContext<'_>, g: &MapGrid, selection: FieldSelection
         )
     });
     w.finish()
+}
+
+/// Neutral metadata field, outside the networked field mask and the wire schemas.
+pub const MAP_GRID_EPOCH_FIELD: &str = "grid_epoch";
+
+/// Names selected by the neutral MapGrid field mask, in bit order.
+pub const MAP_GRID_FIELDS: &[&str] = MapGrid::FIELD_NAMES;
+
+fn grid_state_with_epoch(
+    ctx: &StateContext<'_>,
+    g: &MapGrid,
+    selection: FieldSelection,
+) -> NeutralValue {
+    let mut state = grid_state(ctx, g, selection);
+    if let (NeutralValue::Struct(fields), Some((world, revision))) =
+        (&mut state, crucible_map::grid_epoch(ctx.world(), ctx.uid()))
+    {
+        fields.push((
+            MAP_GRID_EPOCH_FIELD.into(),
+            NeutralValue::List(vec![
+                NeutralValue::UInt(world),
+                NeutralValue::UInt(revision),
+            ]),
+        ));
+    }
+    state
 }

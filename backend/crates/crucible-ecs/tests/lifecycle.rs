@@ -196,6 +196,30 @@ fn removal_during_iteration() {
 }
 
 #[test]
+fn query_preserves_dense_order_and_rechecks_the_smallest_storage() {
+    let mut world = World::new();
+    let [a, b, c, d] = std::array::from_fn(|_| world.spawn());
+    for uid in [a, b, c] {
+        world.add_component(uid, A(0)).unwrap();
+    }
+    for uid in [c, a, d] {
+        world.add_component(uid, Other).unwrap();
+    }
+    assert_eq!(world.query::<A>().into_snapshot(), [a, b, c]);
+    assert_eq!(world.query::<(A, Other)>().into_snapshot(), [a, c]);
+    assert_eq!(world.query::<(Other, A)>().into_snapshot(), [c, a]);
+    assert_eq!(world.query::<(A, A)>().into_snapshot(), [a, b, c]);
+
+    world.add_component(b, Other).unwrap();
+    let mut query = world.query::<(Other, A)>();
+    assert_eq!(query.next(&world), Some(a));
+    assert!(world.remove_component::<A>(b));
+    world.add_component(d, A(0)).unwrap();
+    assert_eq!(query.next(&world), Some(c));
+    assert_eq!(query.next(&world), None);
+}
+
+#[test]
 fn iteration_survives_structural_changes() {
     struct B;
     impl Component for B {}

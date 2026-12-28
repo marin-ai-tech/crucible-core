@@ -159,18 +159,27 @@ pub struct TestServer {
 impl TestServer {
     /// Launches an extension with the replication module enabled.
     pub fn new(launcher: Launcher, config: LaunchConfig) -> Result<Self, Box<dyn Error>> {
-        let mut runtime = launcher.launch(config)?;
+        Ok(Self::from_runtime(launcher.launch(config)?))
+    }
+
+    /// Wraps an already admitted runtime with an independent test clock.
+    pub fn from_runtime(mut runtime: ServerRuntime) -> Self {
         let clock = ManualClock::new();
         runtime = runtime.with_clock(Box::new(clock.clone()));
         assert!(
             runtime.world().resource::<ReplicationState>().is_some(),
             "replication module is not enabled"
         );
-        Ok(Self {
+        Self {
             runtime,
             clock,
             clients: Vec::new(),
-        })
+        }
+    }
+
+    /// Returns the runtime so the caller can finish its lifecycle.
+    pub fn into_runtime(self) -> ServerRuntime {
+        self.runtime
     }
 
     /// Returns the built server for map loading and world inspection.
@@ -335,6 +344,29 @@ impl TestServer {
             .unwrap()
             .lock()
             .receive_input(user, input)
+    }
+
+    /// Submit input with the same session/round control binding used by an agent seat.
+    pub fn send_bound_input(&mut self, index: usize, input: PlayerInput) -> InputReceipt {
+        let user = self.clients[index].user().clone();
+        let session = self.session(index).expect("bound input needs a session");
+        let connection = session.connection();
+        let control = crucible_replication::InputControl {
+            entity: session
+                .entity()
+                .expect("bound input needs a controlled entity"),
+            generation: session.control_generation(),
+            round: self.runtime.rounds().round(),
+            track_held: false,
+        };
+        let mut replication = self
+            .runtime
+            .world()
+            .resource::<ReplicationState>()
+            .unwrap()
+            .lock();
+        replication.set_input_connection(&user, connection);
+        replication.receive_bound_input(&user, input, control)
     }
 
     /// Presses or releases a movement button on the next tick.

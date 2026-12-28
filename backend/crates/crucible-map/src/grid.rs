@@ -61,6 +61,22 @@ impl Map {
         self.lighting_enabled
     }
 
+    /// Sets whether a map is paused and marks the change for replication.
+    pub fn set_map_paused(world: &mut World, map: MapId, paused: bool) -> bool {
+        let Some(entity) = map_entity(world, map) else {
+            return false;
+        };
+        Self::set_paused(world, entity, paused)
+    }
+
+    /// Sets whether the client applies lighting to a map.
+    pub fn set_map_lighting_enabled(world: &mut World, map: MapId, enabled: bool) -> bool {
+        let Some(entity) = map_entity(world, map) else {
+            return false;
+        };
+        Self::set_lighting_enabled(world, entity, enabled)
+    }
+
     /// Enables map lighting so it remains active when light sources are disabled.
     pub fn enable_lighting(world: &mut World, map: MapId) {
         let Some(entity) = map_entity(world, map) else {
@@ -299,7 +315,7 @@ pub fn get_tile(world: &World, grid: EntityUid, indices: Vector2i) -> Option<Til
 /// [`OverVoid`](crate::OverVoid) for entities above it. Returns the previous tile,
 /// or `None` if the entity has no grid.
 pub fn set_tile(world: &mut World, grid: EntityUid, indices: Vector2i, tile: Tile) -> Option<Tile> {
-    let tick = world.current_tick();
+    let tick = world.change_tick();
     let old = world.get_mut::<MapGrid>(grid)?.put(indices, tile, tick);
     if old == tile {
         return Some(old);

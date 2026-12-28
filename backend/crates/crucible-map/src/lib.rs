@@ -55,6 +55,7 @@
 //! ```
 
 mod events;
+mod gravity;
 mod grid;
 mod loader;
 mod lookup;
@@ -66,18 +67,27 @@ mod tile;
 mod transform;
 
 pub use events::{OverVoid, TileChanged};
+pub use gravity::{Gravity, GravityAffected, register_map_gravity};
+mod room;
 pub use grid::{
     Chunk, DEFAULT_CHUNK_SIZE, Map, MapGrid, MapId, create_grid, create_map, get_tile,
     grids_on_map, map_entity, maps, set_tile, tile_at,
 };
 pub use loader::{
-    ComponentSpawner, FileEntities, LoadedMap, MapDiagnostic, MapLoadError, MapLoader,
-    MissingPrototypes,
+    ComponentSpawner, FileEntities, LoadedGrid, LoadedMap, MapDiagnostic, MapLoadError, MapLoader,
+    MissingPrototypes, ParsedMap, SourceLoadedMap, map_prototype_groups,
 };
-pub use lookup::{entities_in_box, entities_in_radius, entities_on_tile};
+pub use lookup::{
+    RadiusQueryCache, entities_in_box, entities_in_radius, entities_on_tile,
+    for_each_entity_in_radius, for_each_entity_in_radius_with_parent,
+};
 pub use math::{Box2, Vec2, Vector2i};
-pub use module::{MODULE_ID, MapModule, VoidTileSystem, load_map};
-pub use system::{MapSystem, SOURCE, register, register_without_transform};
+pub use module::{
+    MODULE_ID, MapModule, VoidTileSystem, load_grid_into, load_map, load_map_with_source,
+    load_parsed_map_with_source, remove_loaded_grid,
+};
+pub use room::{MapRoom, register_map_room};
+pub use system::{MapSystem, SOURCE, grid_epoch, register, register_without_transform};
 pub use tile::{
     EMPTY_FIELD, TILE_KIND, Tile, TileDefinitions, TileDefinitionsError, register_tile_kind,
 };

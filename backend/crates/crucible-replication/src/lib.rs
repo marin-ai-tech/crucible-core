@@ -63,9 +63,12 @@ mod components;
 mod events;
 mod frame;
 mod input;
+mod input_view;
 mod map_states;
 mod module;
+mod prototype_override;
 mod replication;
+mod round_inputs;
 mod value;
 mod visibility;
 
@@ -73,17 +76,55 @@ pub use components::{ReplicatedComponents, ReplicationError, StateContext, State
 pub use events::{EventTarget, NetEvents, NetworkEvent, OutgoingEvent, send_network_event};
 pub use frame::{ComponentState, EntityState, PlayerStateFrame};
 pub use input::{
-    ButtonState, ClientEvent, DueInput, InputBuffer, InputCommand, InputControl, InputPayload,
-    InputReceipt, NetCoordinates, PlayerInput,
+    ButtonState, ClientEvent, DueInput, InputAssignment, InputBuffer, InputCommand, InputControl,
+    InputPayload, InputReceipt, NetCoordinates, PlayerInput,
 };
-pub use map_states::{grid_state, map_state, register_map_states, transform_state};
+pub use input_view::{InputView, ViewDelays, active_input_view, with_input_view};
+pub use map_states::{
+    MAP_GRID_EPOCH_FIELD, MAP_GRID_FIELDS, enable_map_grid_epochs, grid_state, map_state,
+    register_map_states, register_map_states_with_grid_epochs, transform_state,
+};
 pub use module::{
-    ClientEventReceived, InputCommandReceived, MODULE_ID, OutgoingUpdates, ReplicationModule,
-    ReplicationState,
+    BoundClientEventPreparing, ClientEventReceived, FloorUseReceived, InputCommandReceived,
+    MODULE_ID, OutgoingUpdates, ReplicationModule, ReplicationState,
 };
+pub use prototype_override::{AuthoritativeStaticPhysics, PresentationName, PrototypeOverride};
 pub use replication::{
     DEFAULT_ENTER_BUDGET, DEFAULT_FORCE_ACK_THRESHOLD, DEFAULT_NEW_ENTITY_BUDGET,
-    DEFAULT_VIEW_RADIUS, PlayerUpdate, Replication, ReplicationConfig, UpdateAuthority,
+    DEFAULT_VIEW_RADIUS, FrameAssemblyTiming, PlayerUpdate, Replication, ReplicationConfig,
+    UpdateAuthority,
 };
+pub use round_inputs::RoundInputs;
 pub use value::{FieldName, FieldSelection, NeutralValue, StructWriter};
-pub use visibility::{AlwaysVisible, HidesContents, SOURCE, register};
+pub use visibility::{
+    AlwaysVisible, HidesContents, PrivateContainerViewer, SOURCE, SealedContents,
+};
+
+/// Registers replication's server-only components.
+pub fn register(
+    builder: &mut crucible_ecs::WorldBuilder,
+) -> Result<(), crucible_ecs::RegistryError> {
+    visibility::register(builder)?;
+    builder.register_component(
+        crucible_ecs::ComponentRegistration::new::<PrototypeOverride>(
+            "ReplicationPrototypeOverride",
+            SOURCE,
+        )
+        .network(crucible_ecs::NetworkPolicy::ServerOnly),
+    )?;
+    builder.register_component(
+        crucible_ecs::ComponentRegistration::new::<PresentationName>(
+            "ReplicationPresentationName",
+            SOURCE,
+        )
+        .network(crucible_ecs::NetworkPolicy::ServerOnly),
+    )?;
+    builder.register_component(
+        crucible_ecs::ComponentRegistration::new::<AuthoritativeStaticPhysics>(
+            "ReplicationAuthoritativeStaticPhysics",
+            SOURCE,
+        )
+        .network(crucible_ecs::NetworkPolicy::ServerOnly),
+    )?;
+    Ok(())
+}

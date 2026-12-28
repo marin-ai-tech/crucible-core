@@ -165,6 +165,7 @@ extern crate self as crucible_ecs;
 
 mod builder;
 mod change;
+mod change_journal;
 mod component;
 mod entity;
 mod event;
@@ -176,6 +177,9 @@ mod world;
 
 pub use builder::{BuildError, WorldBuilder};
 pub use change::{FieldMask, NetworkedComponent, Tick};
+pub use change_journal::{
+    CHANGE_JOURNAL_LIMIT, ChangeCursor, ChangeHistoryError, EntityChange, EntityChangeKind,
+};
 pub use component::{
     Component, ComponentAdd, ComponentError, ComponentInit, ComponentLifeStage, ComponentRemove,
     ComponentShutdown, ComponentStartup, EntityTerminating,

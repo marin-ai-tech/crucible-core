@@ -7,6 +7,10 @@
 | Grid | A map entity that stores tiles at integer coordinates and has its own transform. |
 | Tick | One fixed step of the simulation. |
 | Replication | Projection of world state and events into per-player data for a transport layer. |
+| Change tick | The tick stamped on a component change, spawn or removal. Changes made between ticks carry the next tick. |
+| Change journal | An opt-in, bounded history of entity changes that a caller reads from its own cursor. |
+| Render delay | How far in the past a client draws other entities. Rules use it to check an action against what the player saw. |
+| Round director | Host logic that schedules round events, for example from a budget. Crucible Core includes none; the administrator client can show and steer one. |
 | Core module | A reusable mechanic compiled into the host, such as a system, component, or prototype kind. |
 | Extension | Rust code that a host selects at startup to choose modules, register its own behavior, and provide content. Its `extension.toml` manifest declares the supported core version range. |
 | Plugin package | A signed tar archive with a manifest and payload files, managed by the administrator client for a host that can load it. |
